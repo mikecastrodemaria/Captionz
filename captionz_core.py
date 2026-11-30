@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import mimetypes
 import queue
 import re
 import threading
@@ -31,6 +32,7 @@ except ImportError:  # pragma: no cover
 
 APP_TITLE = "Captionz · Ollama vision captioning"
 DEFAULT_OLLAMA_URL = "http://localhost:11434"
+DEFAULT_OPENAI_URL = "http://localhost:8888"    # Unsloth Studio's default port
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
 APP_DIR = Path(__file__).resolve().parent
 SETTINGS_FILE = APP_DIR / "settings.json"
@@ -268,9 +270,12 @@ class Job:
 
 @dataclass
 class Settings:
-    backend: str = "ollama"         # ollama | hf (transformers, Hugging Face Spaces)
+    backend: str = "ollama"         # ollama | llamacpp | openai | hf (transformers, Hugging Face Spaces)
     ollama_url: str = DEFAULT_OLLAMA_URL
     model: str = ""
+    openai_url: str = DEFAULT_OPENAI_URL   # OpenAI-compatible server (Unsloth, LM Studio, vLLM…)
+    openai_key: str = ""            # its API key (Bearer), empty when the server asks for none
+    openai_model: str = ""          # model id when backend == "openai"
     hf_model: str = ""              # transformers model id when backend == "hf"
     llamacpp_model: str = ""        # local GGUF model name when backend == "llamacpp"
     llamacpp_dir: str = ""          # llama.cpp folder (binary + models), empty = <app>/llamacpp
@@ -406,13 +411,70 @@ class OllamaBackend(Backend):
                                    max_tokens=self.max_tokens, no_think=self.no_think)
 
 
-BACKENDS = ("ollama", "llamacpp", "hf")
-BACKEND_LABELS = {"ollama": "Ollama", "llamacpp": "llama.cpp (sans Ollama)", "hf": "transformers (GPU)"}
+class OpenAIBackend(Backend):
+    """Any OpenAI-compatible server (Unsloth Studio, LM Studio, vLLM, a llama-server
+    of your own): /v1/models and /v1/chat/completions with the image as a data URL,
+    and an optional Bearer key. The server owns the model: nothing is loaded or
+    unloaded from here, and the API does not say which models see images, so
+    every model is listed."""
+    name = "openai"
+
+    def __init__(self, url: str = DEFAULT_OPENAI_URL, api_key: str = "", max_tokens: int = 1024,
+                 timeout: int = 600):
+        u = (url or DEFAULT_OPENAI_URL).strip().rstrip("/")
+        self.base_url = u[:-3].rstrip("/") if u.lower().endswith("/v1") else u   # with or without /v1
+        self.api_key = (api_key or "").strip()
+        self.max_tokens = max_tokens
+        self.timeout = timeout
+
+    def _request(self, method: str, path: str, payload: dict | None = None, timeout: int | None = None) -> dict:
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(self.base_url + path, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                raise RuntimeError(f"clé API refusée par {self.base_url} (HTTP {e.code})") from e
+            raise
+
+    def list_models(self) -> list[str]:
+        data = self._request("GET", "/v1/models", timeout=15).get("data") or []
+        return [m["id"] for m in data if isinstance(m, dict) and m.get("id")]
+
+    def caption(self, model, prompt, image_path, *, temperature=0.2, max_side=1024) -> str:
+        b64 = OllamaClient.encode_image(Path(image_path), max_side)
+        # encode_image gives JPEG when Pillow could read the file, the raw bytes otherwise
+        mime = "image/jpeg" if b64.startswith("/9j/") else (mimetypes.guess_type(str(image_path))[0] or "image/png")
+        payload: dict = {"model": model, "stream": False, "temperature": temperature, "messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}]}]}
+        if self.max_tokens and self.max_tokens > 0:
+            payload["max_tokens"] = int(self.max_tokens)
+        resp = self._request("POST", "/v1/chat/completions", payload)
+        choice = (resp.get("choices") or [{}])[0]
+        content = (choice.get("message") or {}).get("content") or ""
+        if isinstance(content, list):               # content parts instead of a string
+            content = " ".join(p.get("text", "") for p in content if isinstance(p, dict))
+        text = OllamaClient.strip_thinking(content)
+        if choice.get("finish_reason") == "length" and not text:
+            raise RuntimeError(f"limite de {self.max_tokens} tokens atteinte sans caption ; augmente « tokens max »")
+        return text
+
+
+BACKENDS = ("ollama", "llamacpp", "openai", "hf")
+BACKEND_LABELS = {"ollama": "Ollama", "llamacpp": "llama.cpp (sans Ollama)",
+                  "openai": "Serveur OpenAI (Unsloth, LM Studio…)", "hf": "transformers (GPU)"}
 
 
 def make_backend(s: "Settings") -> Backend:
     """Backend chosen by settings: "ollama" (default), "llamacpp" (bundled
-    llama-server + GGUF, no Ollama needed, see captionz_llamacpp.py) or "hf"
+    llama-server + GGUF, no Ollama needed, see captionz_llamacpp.py), "openai"
+    (an OpenAI-compatible server already running: Unsloth, LM Studio…) or "hf"
     (transformers, see captionz_hf.py — used on Hugging Face Spaces)."""
     if s.backend == "hf":
         from captionz_hf import HFBackend  # lazy: torch/transformers are heavy and optional
@@ -421,12 +483,15 @@ def make_backend(s: "Settings") -> Backend:
         from captionz_llamacpp import LlamaCppBackend
         return LlamaCppBackend(s.llamacpp_dir or None, s.llamacpp_model, s.llamacpp_build, s.max_tokens or 1024,
                                no_think=s.no_think)
+    if s.backend == "openai":
+        return OpenAIBackend(s.openai_url, s.openai_key, s.max_tokens)
     return OllamaBackend(s.ollama_url, s.keep_alive, s.cpu_only, s.vision_blocklist, s.max_tokens, s.no_think)
 
 
 def active_model(s: "Settings") -> str:
     """Model name relevant to the selected backend."""
-    return {"ollama": s.model, "llamacpp": s.llamacpp_model, "hf": s.hf_model}.get(s.backend, s.model)
+    return {"ollama": s.model, "llamacpp": s.llamacpp_model, "openai": s.openai_model,
+            "hf": s.hf_model}.get(s.backend, s.model)
 
 
 # --------------------------------------------------------------------------- #

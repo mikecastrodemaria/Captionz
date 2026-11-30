@@ -21,8 +21,8 @@ from pathlib import Path
 from nicegui import run, ui
 
 from captionz_core import (
-    APP_TITLE, BACKEND_LABELS, BACKENDS, CAPTION_LENGTHS, CAPTION_TYPES, DEFAULT_OLLAMA_URL, EXTRA_OPTIONS,
-    IMAGE_EXTS, Captioner, Job, OllamaClient, Settings, active_model, collect_images, save_pasted_image,
+    APP_TITLE, BACKEND_LABELS, BACKENDS, CAPTION_LENGTHS, CAPTION_TYPES, DEFAULT_OLLAMA_URL, DEFAULT_OPENAI_URL,
+    EXTRA_OPTIONS, IMAGE_EXTS, Captioner, Job, OllamaClient, OpenAIBackend, Settings, active_model, collect_images, save_pasted_image,
 )
 from captionz_llamacpp import DEFAULT_DIR as LC_DIR, DEFAULT_MODEL as LC_DEFAULT, KNOWN_MODELS as LC_KNOWN, \
     ModelRegistry, ServerBinary
@@ -40,7 +40,7 @@ jobs: list[Job] = []
 captioner = Captioner()
 W: dict[str, object] = {}   # widgets
 MODELS_BY_BACKEND: dict[str, str] = {"ollama": settings.model, "llamacpp": settings.llamacpp_model,
-                                     "hf": settings.hf_model}
+                                     "openai": settings.openai_model, "hf": settings.hf_model}
 
 
 def lc_registry() -> ModelRegistry:
@@ -59,6 +59,9 @@ def collect_settings() -> Settings:
         backend=W["backend"].value,
         ollama_url=(W["url"].value or "").strip() or DEFAULT_OLLAMA_URL,
         model=MODELS_BY_BACKEND.get("ollama", ""),
+        openai_url=(W["oa_url"].value or "").strip() or DEFAULT_OPENAI_URL,
+        openai_key=(W["oa_key"].value or "").strip(),
+        openai_model=MODELS_BY_BACKEND.get("openai", ""),
         llamacpp_model=MODELS_BY_BACKEND.get("llamacpp", ""),
         hf_model=MODELS_BY_BACKEND.get("hf", ""),
         llamacpp_dir=settings.llamacpp_dir,
@@ -176,6 +179,7 @@ def add_paths(paths: list[Path]) -> None:
 def on_backend_change() -> None:
     b = W["backend"].value
     W["url"].visible = b == "ollama"
+    W["oa_url"].visible = W["oa_key"].visible = b == "openai"
     W["btn_models"].visible = b == "llamacpp"
     W["model"].options = [MODELS_BY_BACKEND.get(b)] if MODELS_BY_BACKEND.get(b) else []
     W["model"].value = MODELS_BY_BACKEND.get(b) or None
@@ -196,14 +200,18 @@ async def refresh_models() -> None:
             models = await run.io_bound(OllamaClient(url, timeout=15).list_vision_models, settings.vision_blocklist)
         elif b == "llamacpp":
             models = lc_registry().list() or [LC_DEFAULT["name"]]
+        elif b == "openai":
+            models = await run.io_bound(OpenAIBackend((W["oa_url"].value or "").strip(),
+                                                      W["oa_key"].value or "").list_models)
         else:
             from captionz_hf import HF_MODELS
             models = list(HF_MODELS)
     except Exception as e:  # noqa: BLE001
-        W["conn"].text = "✖ hors ligne" if b == "ollama" else "✖ erreur"
+        W["conn"].text = "✖ hors ligne" if b in ("ollama", "openai") else "✖ erreur"
         W["model"].options = []
         W["model"].update()
-        log(f"{'Impossible de joindre Ollama' if b == 'ollama' else 'Erreur'} : {e}")
+        what = {"ollama": "Impossible de joindre Ollama", "openai": "Serveur OpenAI injoignable"}.get(b, "Erreur")
+        log(f"{what} : {e}")
         return
     W["model"].options = models
     if models:
@@ -213,10 +221,12 @@ async def refresh_models() -> None:
         if b == "llamacpp":
             have = lc_registry().list()
             W["conn"].text = f"✔ {len(have)} modèle(s) local(aux)" if have else "modèle par défaut téléchargé au 1er lancement (≈ 2,9 Go)"
+        elif b == "openai":
+            W["conn"].text = f"✔ {len(models)} modèle(s) : choisis un modèle vision"
         else:
             W["conn"].text = f"✔ {len(models)} modèle(s) vision"
     else:
-        W["conn"].text = "aucun modèle vision"
+        W["conn"].text = "aucun modèle" if b == "openai" else "aucun modèle vision"
         if b == "ollama":
             log("Aucun modèle vision trouvé. Exemple : ollama pull qwen3-vl:8b")
     W["model"].update()
@@ -370,7 +380,7 @@ def start(indices: list[int] | None, force: bool = False) -> None:
     if captioner.is_running():
         return
     s = collect_settings()
-    if not active_model(s) and s.backend == "ollama":
+    if not active_model(s) and s.backend in ("ollama", "openai"):
         ui.notify("Sélectionne un modèle vision.", type="warning")
         return
     if not jobs:
@@ -499,12 +509,16 @@ def build() -> None:
                     W["backend"] = ui.select({b: BACKEND_LABELS[b] for b in BACKENDS}, value=s.backend,
                                              label="Backend", on_change=lambda e: (on_backend_change(), refresh_models())).classes("w-52")
                     W["url"] = ui.input("URL Ollama", value=s.ollama_url).classes("w-52")
+                    W["oa_url"] = ui.input("URL du serveur OpenAI", value=s.openai_url).classes("w-52")
+                    W["oa_key"] = ui.input("Clé API", value=s.openai_key, password=True,
+                                           password_toggle_button=True).classes("w-52")
                     m0 = active_model(s)
                     W["model"] = ui.select([m0] if m0 else [], value=m0 or None, label="Modèle",
                                            on_change=lambda e: on_model_change()).classes("flex-grow")
                     ui.button(icon="refresh", on_click=refresh_models).props("flat round")
                     W["btn_models"] = ui.button("Modèles llama.cpp…", icon="folder", on_click=open_model_manager).props("flat")
                 W["url"].visible = s.backend == "ollama"
+                W["oa_url"].visible = W["oa_key"].visible = s.backend == "openai"
                 W["btn_models"].visible = s.backend == "llamacpp"
 
             with ui.card().classes("w-full"):

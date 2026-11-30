@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import threading
 import time
@@ -31,15 +32,19 @@ from captionz_core import (
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="captionz", description="Batch image captioning (Ollama or transformers)")
+    ap = argparse.ArgumentParser(prog="captionz", description="Batch image captioning (Ollama, llama.cpp, an OpenAI-compatible server or transformers)")
     ap.add_argument("paths", nargs="*", help="images and/or folders")
     ap.add_argument("-r", "--recursive", action="store_true", default=None, help="recurse into folders")
     ap.add_argument("--no-recursive", dest="recursive", action="store_false")
 
     b = ap.add_argument_group("backend")
-    b.add_argument("--backend", choices=BACKENDS, help="ollama (default), llamacpp (bundled llama-server, no Ollama) or hf (transformers)")
-    b.add_argument("--url", help="Ollama URL (default http://localhost:11434)")
-    b.add_argument("-m", "--model", help="Ollama model name")
+    b.add_argument("--backend", choices=BACKENDS, help="ollama (default), llamacpp (bundled llama-server, no Ollama), "
+                        "openai (an OpenAI-compatible server: Unsloth, LM Studio, vLLM) or hf (transformers)")
+    b.add_argument("--url", help="server URL: Ollama (default http://localhost:11434), or the OpenAI-compatible "
+                                 "server with --backend openai (default http://localhost:8888)")
+    b.add_argument("-m", "--model", help="model name (Ollama, or the server's model id with --backend openai)")
+    b.add_argument("--api-key", help="API key of the OpenAI-compatible server (backend openai); "
+                                     "the CAPTIONZ_API_KEY environment variable works too")
     b.add_argument("--hf-model", help="transformers model id (backend hf)")
     b.add_argument("--lc-model", help="local llama.cpp model name (backend llamacpp, see captionz_models.py list)")
     b.add_argument("--keep-alive", help="Ollama keep_alive, e.g. 10m or 0")
@@ -84,9 +89,18 @@ def settings_from_args(a: argparse.Namespace) -> Settings:
     if a.backend:
         s.backend = a.backend
     if a.url:
-        s.ollama_url = a.url
+        if s.backend == "openai":
+            s.openai_url = a.url
+        else:
+            s.ollama_url = a.url
     if a.model:
-        s.model = a.model
+        if s.backend == "openai":
+            s.openai_model = a.model
+        else:
+            s.model = a.model
+    key = a.api_key or os.environ.get("CAPTIONZ_API_KEY")
+    if key:
+        s.openai_key = key
     if a.hf_model:
         s.hf_model = a.hf_model
     if a.lc_model:
@@ -158,7 +172,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as e:  # noqa: BLE001
             sys.exit(f"cannot list models: {e}")
         for m in models:
-            print(("* " if m == (s.model if s.backend == "ollama" else s.hf_model) else "  ") + m)
+            print(("* " if m == active_model(s) else "  ") + m)
         return 0
     if a.save:
         s.save()
@@ -186,6 +200,14 @@ def main(argv: list[str] | None = None) -> int:
         if not models:
             sys.exit("no vision model installed (e.g. ollama pull qwen3-vl:8b)")
         s.model = models[0]
+    if s.backend == "openai" and not s.openai_model:
+        try:
+            models = backend.list_models()
+        except Exception as e:  # noqa: BLE001
+            sys.exit(f"cannot reach the OpenAI-compatible server at {s.openai_url}: {e}")
+        if not models:
+            sys.exit(f"the server at {s.openai_url} lists no model")
+        s.openai_model = models[0]       # the API does not say which models see images: -m picks one
     model_label = active_model(s) or "default"
     if not a.quiet:
         print(f"{len(images)} image(s) · backend {s.backend} · model {model_label}")

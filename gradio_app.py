@@ -25,8 +25,8 @@ from pathlib import Path
 import gradio as gr
 
 from captionz_core import (
-    BACKEND_LABELS, BACKENDS, CAPTION_LENGTHS, CAPTION_TYPES, DEFAULT_OLLAMA_URL, EXTRA_OPTIONS, IMAGE_EXTS,
-    BatchProgress, Job, Settings, build_prompt, make_backend, run_jobs, save_pasted_image,
+    BACKEND_LABELS, BACKENDS, CAPTION_LENGTHS, CAPTION_TYPES, DEFAULT_OLLAMA_URL, DEFAULT_OPENAI_URL, EXTRA_OPTIONS,
+    IMAGE_EXTS, BatchProgress, Job, Settings, active_model, build_prompt, make_backend, run_jobs, save_pasted_image,
 )
 from captionz_llamacpp import DEFAULT_DIR as LC_DIR, DEFAULT_MODEL as LC_DEFAULT, KNOWN_MODELS as LC_KNOWN, \
     ModelRegistry, ServerBinary
@@ -42,10 +42,11 @@ _backend_cache: dict[str, object] = {}
 # --------------------------------------------------------------------------- #
 def settings_from_ui(backend, url, model, hf_model, ctype, length, options, name, custom,
                      prefix, suffix, single, temperature, max_side, max_tokens=1024, no_think=True,
-                     lc_model="") -> Settings:
+                     lc_model="", oa_url="", oa_key="", oa_model="") -> Settings:
     s = Settings.load()
     s.backend, s.ollama_url, s.model, s.hf_model = backend, url or DEFAULT_OLLAMA_URL, model or "", hf_model or ""
     s.llamacpp_model = lc_model or ""
+    _openai_from_ui(s, oa_url, oa_key, oa_model)
     s.caption_type, s.caption_length, s.options = ctype, length, list(options or [])
     s.name, s.custom_prompt = name or "", custom or ""
     s.prefix, s.suffix, s.single_line = prefix or "", suffix or "", bool(single)
@@ -55,8 +56,16 @@ def settings_from_ui(backend, url, model, hf_model, ctype, length, options, name
     return s.normalized()
 
 
+def _openai_from_ui(s: Settings, oa_url, oa_key, oa_model="") -> None:
+    """The key box starts empty (the page may be shared): empty = the key of settings.json."""
+    s.openai_url = (oa_url or "").strip() or s.openai_url or DEFAULT_OPENAI_URL
+    s.openai_key = (oa_key or "").strip() or s.openai_key
+    s.openai_model = oa_model or ""
+
+
 def get_backend(s: Settings):
-    key = f"{s.backend}|{s.ollama_url}|{s.hf_model}|{s.llamacpp_model}|{s.max_tokens}|{s.no_think}"
+    key = (f"{s.backend}|{s.ollama_url}|{s.hf_model}|{s.llamacpp_model}|{s.max_tokens}|{s.no_think}"
+           f"|{s.openai_url}|{s.openai_key}")
     if key not in _backend_cache:
         _backend_cache.clear()
         _backend_cache[key] = make_backend(s)
@@ -68,9 +77,10 @@ def lc_registry() -> ModelRegistry:
     return ModelRegistry(Path(s.llamacpp_dir) if s.llamacpp_dir else LC_DIR)
 
 
-def list_models(backend, url, hf_model, lc_model):
+def list_models(backend, url, hf_model, lc_model, oa_url="", oa_key=""):
     s = Settings.load()
     s.backend, s.ollama_url, s.hf_model, s.llamacpp_model = backend, url or DEFAULT_OLLAMA_URL, hf_model or "", lc_model or ""
+    _openai_from_ui(s, oa_url, oa_key)
     try:
         models = get_backend(s).list_models()
         status = f"✔ {len(models)} modèle(s)"
@@ -80,7 +90,7 @@ def list_models(backend, url, hf_model, lc_model):
         models, status = [], f"✖ {e}"
     upd = gr.update(choices=models, value=models[0] if models else None)
     return (upd if backend == "ollama" else gr.update(), upd if backend == "hf" else gr.update(),
-            upd if backend == "llamacpp" else gr.update(), status)
+            upd if backend == "llamacpp" else gr.update(), upd if backend == "openai" else gr.update(), status)
 
 
 def lc_action(kind, arg, progress=gr.Progress()):
@@ -167,21 +177,25 @@ def make_zip(items) -> str | None:
 
 
 def run_all(items, backend, url, model, hf_model, ctype, length, options, name, custom,
-            prefix, suffix, single, temperature, max_side, max_tokens, no_think, lc_model, progress=gr.Progress()):
+            prefix, suffix, single, temperature, max_side, max_tokens, no_think, lc_model,
+            oa_url="", oa_key="", oa_model="", progress=gr.Progress()):
     items = list(items or [])
     if not items:
         yield items, *render(items), None, "Ajoute d'abord des images."
         return
     s = settings_from_ui(backend, url, model, hf_model, ctype, length, options, name, custom,
-                         prefix, suffix, single, temperature, max_side, max_tokens, no_think, lc_model)
+                         prefix, suffix, single, temperature, max_side, max_tokens, no_think, lc_model,
+                         oa_url, oa_key, oa_model)
     try:
         be = get_backend(s)
         if s.backend == "ollama" and not s.model:
             s.model = be.list_models()[0]
+        if s.backend == "openai" and not s.openai_model:
+            s.openai_model = be.list_models()[0]
     except Exception as e:  # noqa: BLE001
         yield items, *render(items), None, f"Backend indisponible : {e}"
         return
-    log = [f"Démarrage : {len(items)} image(s), backend {s.backend}, modèle {s.model or s.hf_model or s.llamacpp_model or 'défaut'}"]
+    log = [f"Démarrage : {len(items)} image(s), backend {s.backend}, modèle {active_model(s) or 'défaut'}"]
     jobs = [Job(Path(it["path"])) for it in items]
     prog = BatchProgress()
     for ev in run_jobs(jobs, None, s, force=True, backend=be, progress=prog, log=log.append):
@@ -247,6 +261,13 @@ def build(default_backend: str = DEFAULT_BACKEND) -> gr.Blocks:
                                                visible=default_backend == "hf", allow_custom_value=True)
                         lc_model = gr.Dropdown([], value=None, label="Modèle llama.cpp (local)", scale=3,
                                                visible=default_backend == "llamacpp", allow_custom_value=True)
+                        oa_url = gr.Textbox(value=s0.openai_url, label="URL du serveur OpenAI", scale=2,
+                                            visible=default_backend == "openai")
+                        oa_key = gr.Textbox(value="", label="Clé API", type="password", scale=2,
+                                            placeholder="vide = clé de settings.json",
+                                            visible=default_backend == "openai")
+                        oa_model = gr.Dropdown([], value=None, label="Modèle (choisis un modèle vision)", scale=3,
+                                               visible=default_backend == "openai", allow_custom_value=True)
                         refresh = gr.Button("↻", scale=0, min_width=48)
                     status = gr.Markdown("…")
                     with gr.Accordion("Modèles llama.cpp (sans Ollama)", open=False, visible=default_backend == "llamacpp") as lc_box:
@@ -320,11 +341,13 @@ def build(default_backend: str = DEFAULT_BACKEND) -> gr.Blocks:
 
         def on_backend(b):
             return (gr.update(visible=b == "ollama"), gr.update(visible=b == "ollama"), gr.update(visible=b == "hf"),
-                    gr.update(visible=b == "llamacpp"), gr.update(visible=b == "llamacpp"))
-        backend.change(on_backend, backend, [url, model, hf_model, lc_model, lc_box]) \
-               .then(list_models, [backend, url, hf_model, lc_model], [model, hf_model, lc_model, status])
-        refresh.click(list_models, [backend, url, hf_model, lc_model], [model, hf_model, lc_model, status])
-        demo.load(list_models, [backend, url, hf_model, lc_model], [model, hf_model, lc_model, status])
+                    gr.update(visible=b == "llamacpp"), gr.update(visible=b == "llamacpp"),
+                    gr.update(visible=b == "openai"), gr.update(visible=b == "openai"), gr.update(visible=b == "openai"))
+        lm_in, lm_out = [backend, url, hf_model, lc_model, oa_url, oa_key], [model, hf_model, lc_model, oa_model, status]
+        backend.change(on_backend, backend, [url, model, hf_model, lc_model, lc_box, oa_url, oa_key, oa_model]) \
+               .then(list_models, lm_in, lm_out)
+        refresh.click(list_models, lm_in, lm_out)
+        demo.load(list_models, lm_in, lm_out)
         lc_dl.click(lambda k: lc_action("download", k), lc_known, [lc_model, lc_log])
         lc_imp.click(lambda o: lc_action("import", o), lc_oll, [lc_model, lc_log])
         lc_srv.click(lambda: lc_action("update-server", ""), None, [lc_model, lc_log])
@@ -335,7 +358,8 @@ def build(default_backend: str = DEFAULT_BACKEND) -> gr.Blocks:
         gallery.select(on_select, items, [sel_idx, caption_box])
         save.click(save_caption, [items, sel_idx, caption_box], [items, gallery, table, zip_out, log])
         run.click(run_all, [items, backend, url, model, hf_model, ctype, length, options, name, custom,
-                            prefix, suffix, single, temperature, max_side, max_tokens, no_think, lc_model],
+                            prefix, suffix, single, temperature, max_side, max_tokens, no_think, lc_model,
+                            oa_url, oa_key, oa_model],
                   [items, gallery, table, zip_out, log])
     return demo
 
