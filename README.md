@@ -86,6 +86,24 @@ drive, copy otherwise) and keeps the model's Ollama system prompt and sampling p
 Only models with a vision projector are listed. Force a llama.cpp flavour with `llamacpp_build` in `settings.json`
 (e.g. `win-vulkan-x64`) or point `CAPTIONZ_LLAMA_SERVER` to your own binary.
 
+## Using an OpenAI-compatible server (Unsloth, LM Studio, vLLM)
+
+Pick **Serveur OpenAI (Unsloth, LM Studio…)** as backend in any UI, or `--backend openai` in the CLI, to caption
+through a server that is already running and speaks the OpenAI API (`/v1/models`, `/v1/chat/completions`):
+[Unsloth Studio](https://github.com/unslothai/unsloth), LM Studio, vLLM, or a `llama-server` of your own.
+
+```bash
+python cli.py photos/ --backend openai --url http://localhost:8888 --api-key sk-unsloth-... -m <model id>
+python cli.py --backend openai --list-models
+```
+
+- URL: the server root, with or without `/v1` (Unsloth prints it at start, usually port 8888).
+- API key: sent as `Authorization: Bearer ...`; leave it empty when the server asks for none. `CAPTIONZ_API_KEY`
+  works too. The UIs keep it in `settings.json` (not committed); the Gradio page never shows the saved key.
+- Model: this API does not say which models see images, so every model is listed: pick a vision one.
+- The server owns the model: Captionz does not load or unload it, and `keep_alive`, `--cpu` and the thinking
+  switch do not apply (`<think>` blocks are still stripped from the caption).
+
 ## Architecture
 
 | File | Role |

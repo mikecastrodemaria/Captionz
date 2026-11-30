@@ -40,8 +40,8 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 from captionz_core import (  # noqa: F401  (re-exported for bench.py and older imports)
-    APP_TITLE, BACKEND_LABELS, BACKENDS, CAPTION_LENGTHS, CAPTION_TYPES, DEFAULT_OLLAMA_URL, DEFAULT_PROMPT,
-    EXTRA_OPTIONS, IMAGE_EXTS, Captioner, Job, OllamaClient, Settings, active_model, build_prompt, collect_images,
+    APP_TITLE, BACKEND_LABELS, BACKENDS, CAPTION_LENGTHS, CAPTION_TYPES, DEFAULT_OLLAMA_URL, DEFAULT_OPENAI_URL,
+    DEFAULT_PROMPT, EXTRA_OPTIONS, IMAGE_EXTS, Captioner, Job, OllamaClient, OpenAIBackend, Settings, active_model, build_prompt, collect_images,
     make_backend, save_pasted_image,
 )
 from captionz_llamacpp import DEFAULT_MODEL as LC_DEFAULT, KNOWN_MODELS as LC_KNOWN, ModelRegistry, ServerBinary
@@ -146,7 +146,18 @@ class App(tk.Tk):
         self.lbl_conn = ttk.Label(top, text="…")
         self.lbl_conn.grid(row=0, column=7, sticky="w", **pad)
         top.columnconfigure(4, weight=1)
-        self._models_by_backend: dict[str, str] = {"ollama": s.model, "llamacpp": s.llamacpp_model, "hf": s.hf_model}
+        # second row: the OpenAI-compatible server (Unsloth, LM Studio…), enabled for that backend only
+        ttk.Label(top, text="Serveur OpenAI :").grid(row=1, column=0, sticky="e", **pad)
+        ttk.Label(top, text="URL :").grid(row=1, column=1, sticky="w", **pad)
+        self.var_oa_url = tk.StringVar(value=s.openai_url)
+        self.ent_oa_url = ttk.Entry(top, textvariable=self.var_oa_url, width=24)
+        self.ent_oa_url.grid(row=1, column=2, sticky="w", **pad)
+        ttk.Label(top, text="Clé API :").grid(row=1, column=3, sticky="w", **pad)
+        self.var_oa_key = tk.StringVar(value=s.openai_key)
+        self.ent_oa_key = ttk.Entry(top, textvariable=self.var_oa_key, show="•", width=40)
+        self.ent_oa_key.grid(row=1, column=4, sticky="we", **pad)
+        self._models_by_backend: dict[str, str] = {"ollama": s.model, "llamacpp": s.llamacpp_model,
+                                                   "openai": s.openai_model, "hf": s.hf_model}
         self._on_backend_change(initial=True)
 
         # --- sources ---
@@ -391,6 +402,9 @@ class App(tk.Tk):
             backend=self.backend,
             ollama_url=self.var_url.get().strip() or DEFAULT_OLLAMA_URL,
             model=self._models_by_backend.get("ollama", ""),
+            openai_url=self.var_oa_url.get().strip() or DEFAULT_OPENAI_URL,
+            openai_key=self.var_oa_key.get().strip(),
+            openai_model=self._models_by_backend.get("openai", ""),
             llamacpp_model=self._models_by_backend.get("llamacpp", ""),
             hf_model=self._models_by_backend.get("hf", ""),
             llamacpp_dir=self.settings.llamacpp_dir,
@@ -504,6 +518,8 @@ class App(tk.Tk):
         b = self.backend
         state = "normal" if b == "ollama" else "disabled"
         self.ent_url.configure(state=state)
+        for w in (self.ent_oa_url, self.ent_oa_key):
+            w.configure(state="normal" if b == "openai" else "disabled")
         self.btn_models.configure(state="normal" if b == "llamacpp" else "disabled")
         self.var_model.set(self._models_by_backend.get(b, ""))
         self.cmb_model.bind("<<ComboboxSelected>>", lambda e: self._models_by_backend.__setitem__(self.backend, self.var_model.get()))
@@ -517,6 +533,7 @@ class App(tk.Tk):
     def refresh_models(self):
         b = self.backend
         url = self.var_url.get().strip() or DEFAULT_OLLAMA_URL
+        oa_url, oa_key = self.var_oa_url.get().strip(), self.var_oa_key.get().strip()
         self.lbl_conn.configure(text="…")
 
         def work():
@@ -525,6 +542,8 @@ class App(tk.Tk):
                     models = OllamaClient(url, timeout=15).list_vision_models(self.settings.vision_blocklist)
                 elif b == "llamacpp":
                     models = self._lc_registry().list() or [LC_DEFAULT["name"]]
+                elif b == "openai":
+                    models = OpenAIBackend(oa_url, oa_key).list_models()
                 else:
                     from captionz_hf import HF_MODELS
                     models = list(HF_MODELS)
@@ -539,8 +558,9 @@ class App(tk.Tk):
         if b != self.backend:
             return
         if error:
-            self.lbl_conn.configure(text="✖ hors ligne" if b == "ollama" else "✖ erreur")
-            self._log(f"{'Impossible de joindre Ollama' if b == 'ollama' else 'Erreur'} : {error}")
+            self.lbl_conn.configure(text="✖ hors ligne" if b in ("ollama", "openai") else "✖ erreur")
+            what = {"ollama": "Impossible de joindre Ollama", "openai": "Serveur OpenAI injoignable"}.get(b, "Erreur")
+            self._log(f"{what} : {error}")
             self.cmb_model["values"] = []
             return
         self.cmb_model["values"] = models
@@ -552,10 +572,12 @@ class App(tk.Tk):
                 have = self._lc_registry().list()
                 self.lbl_conn.configure(text=f"✔ {len(have)} modèle(s) local(aux)" if have
                                         else "modèle par défaut téléchargé au 1er lancement (≈ 2,9 Go)")
+            elif b == "openai":
+                self.lbl_conn.configure(text=f"✔ {len(models)} modèle(s) : choisis un modèle vision")
             else:
                 self.lbl_conn.configure(text=f"✔ {len(models)} modèle(s) vision")
         else:
-            self.lbl_conn.configure(text="aucun modèle vision")
+            self.lbl_conn.configure(text="aucun modèle" if b == "openai" else "aucun modèle vision")
             if b == "ollama":
                 self._log("Aucun modèle vision trouvé. Exemple : `ollama pull qwen3-vl:8b`.")
 
@@ -761,7 +783,7 @@ class App(tk.Tk):
         if self.captioner.is_running():
             return
         s = self._collect_settings()
-        if not active_model(s) and s.backend == "ollama":
+        if not active_model(s) and s.backend in ("ollama", "openai"):
             messagebox.showwarning(APP_TITLE, "Sélectionne un modèle vision.")
             return
         if not self.jobs:
