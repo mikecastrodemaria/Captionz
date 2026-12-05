@@ -25,7 +25,8 @@ Features:
   - Background processing with progress, log and clean stop
 
 Dependencies: Python 3.10+ (stdlib). Pillow optional (preview + downscaling).
-The UI language is French.
+The UI language is French by default, English is available (`--lang en`, the
+language combobox, or `language` in settings.json — see i18n.py).
 """
 
 from __future__ import annotations
@@ -40,11 +41,13 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 from captionz_core import (  # noqa: F401  (re-exported for bench.py and older imports)
-    APP_TITLE, BACKEND_LABELS, BACKENDS, CAPTION_LENGTHS, CAPTION_TYPES, DEFAULT_OLLAMA_URL, DEFAULT_OPENAI_URL,
+    APP_TITLE, BACKENDS, CAPTION_LENGTHS, CAPTION_TYPES, DEFAULT_OLLAMA_URL, DEFAULT_OPENAI_URL,
     DEFAULT_PROMPT, EXTRA_OPTIONS, IMAGE_EXTS, Captioner, Job, OllamaClient, OpenAIBackend, Settings, active_model, build_prompt, collect_images,
     make_backend, save_pasted_image,
 )
-from captionz_llamacpp import DEFAULT_MODEL as LC_DEFAULT, KNOWN_MODELS as LC_KNOWN, ModelRegistry, ServerBinary
+from captionz_llamacpp import DEFAULT_MODEL as LC_DEFAULT, KNOWN_MODELS as LC_KNOWN, ModelRegistry, ServerBinary, \
+    set_language as lc_set_language
+from i18n import backend_labels, language_options, status_label, t
 
 try:
     from PIL import Image, ImageGrab, ImageTk  # optional: preview, downscaling, paste
@@ -89,13 +92,16 @@ class ScrollFrame(ttk.Frame):
 # Tkinter UI
 # --------------------------------------------------------------------------- #
 class App(tk.Tk):
-    def __init__(self):
+    def __init__(self, lang: str | None = None):
         super().__init__()
+        self.settings = Settings.load()
+        if lang:                                   # --lang wins over settings.json
+            self.settings.language = lang
+        self.lang = self.settings.language
+        lc_set_language(self.lang)
         self.title(APP_TITLE)
         self.geometry("1480x920")
         self.minsize(1100, 700)
-
-        self.settings = Settings.load()
         self.jobs: list[Job] = []
         self.captioner = Captioner()
         self.ui_queue: "queue.Queue[tuple]" = queue.Queue()
@@ -116,6 +122,7 @@ class App(tk.Tk):
     def _build_ui(self):
         pad = {"padx": 6, "pady": 3}
         s = self.settings
+        BL = backend_labels(self.lang)
         paned = ttk.PanedWindow(self, orient="horizontal")
         paned.pack(fill="both", expand=True, padx=6, pady=6)
         left = ttk.Frame(paned)
@@ -124,75 +131,80 @@ class App(tk.Tk):
         paned.add(right, weight=2)
 
         # ================= left column: settings =================
-        top = ttk.LabelFrame(left, text="Moteur")
+        top = ttk.LabelFrame(left, text=t(self.lang, "engine"))
         top.pack(fill="x", **pad)
-        self.var_backend_label = tk.StringVar(value=BACKEND_LABELS.get(s.backend, BACKEND_LABELS["ollama"]))
+        self.var_backend_label = tk.StringVar(value=BL.get(s.backend, BL["ollama"]))
         cbb = ttk.Combobox(top, textvariable=self.var_backend_label, state="readonly", width=22,
-                           values=[BACKEND_LABELS[b] for b in BACKENDS])
+                           values=[BL[b] for b in BACKENDS])
         cbb.grid(row=0, column=0, sticky="w", **pad)
         cbb.bind("<<ComboboxSelected>>", lambda e: self._on_backend_change())
-        self.lbl_url = ttk.Label(top, text="URL :")
-        self.lbl_url.grid(row=0, column=1, sticky="w", **pad)
+        self.var_lang = tk.StringVar(value=language_options(self.lang)[self.lang])
+        self.lang_cbb = ttk.Combobox(top, textvariable=self.var_lang, state="readonly", width=12,
+                                     values=list(language_options(self.lang).values()))
+        self.lang_cbb.grid(row=0, column=1, sticky="w", **pad)
+        self.lang_cbb.bind("<<ComboboxSelected>>", lambda e: self._on_language_change())
+        self.lbl_url = ttk.Label(top, text=t(self.lang, "url_short"))
+        self.lbl_url.grid(row=0, column=2, sticky="w", **pad)
         self.var_url = tk.StringVar(value=s.ollama_url)
         self.ent_url = ttk.Entry(top, textvariable=self.var_url, width=24)
-        self.ent_url.grid(row=0, column=2, sticky="w", **pad)
-        ttk.Label(top, text="Modèle :").grid(row=0, column=3, sticky="w", **pad)
+        self.ent_url.grid(row=0, column=3, sticky="w", **pad)
+        ttk.Label(top, text=t(self.lang, "model") + " :").grid(row=0, column=4, sticky="w", **pad)
         self.var_model = tk.StringVar(value=active_model(s))
         self.cmb_model = ttk.Combobox(top, textvariable=self.var_model, state="readonly", width=40)
-        self.cmb_model.grid(row=0, column=4, sticky="we", **pad)
-        ttk.Button(top, text="↻", width=3, command=self.refresh_models).grid(row=0, column=5, **pad)
-        self.btn_models = ttk.Button(top, text="Modèles llama.cpp…", command=self.open_model_manager)
-        self.btn_models.grid(row=0, column=6, **pad)
+        self.cmb_model.grid(row=0, column=5, sticky="we", **pad)
+        ttk.Button(top, text="↻", width=3, command=self.refresh_models).grid(row=0, column=6, **pad)
+        self.btn_models = ttk.Button(top, text=t(self.lang, "lc_models_btn"), command=self.open_model_manager)
+        self.btn_models.grid(row=0, column=7, **pad)
         self.lbl_conn = ttk.Label(top, text="…")
-        self.lbl_conn.grid(row=0, column=7, sticky="w", **pad)
-        top.columnconfigure(4, weight=1)
+        self.lbl_conn.grid(row=0, column=8, sticky="w", **pad)
+        top.columnconfigure(5, weight=1)
         # second row: the OpenAI-compatible server (Unsloth, LM Studio…), enabled for that backend only
-        ttk.Label(top, text="Serveur OpenAI :").grid(row=1, column=0, sticky="e", **pad)
-        ttk.Label(top, text="URL :").grid(row=1, column=1, sticky="w", **pad)
+        ttk.Label(top, text=t(self.lang, "openai_server")).grid(row=1, column=0, sticky="e", **pad)
+        ttk.Label(top, text=t(self.lang, "url_short")).grid(row=1, column=2, sticky="w", **pad)
         self.var_oa_url = tk.StringVar(value=s.openai_url)
         self.ent_oa_url = ttk.Entry(top, textvariable=self.var_oa_url, width=24)
-        self.ent_oa_url.grid(row=1, column=2, sticky="w", **pad)
-        ttk.Label(top, text="Clé API :").grid(row=1, column=3, sticky="w", **pad)
+        self.ent_oa_url.grid(row=1, column=3, sticky="w", **pad)
+        ttk.Label(top, text=t(self.lang, "api_key") + " :").grid(row=1, column=4, sticky="w", **pad)
         self.var_oa_key = tk.StringVar(value=s.openai_key)
         self.ent_oa_key = ttk.Entry(top, textvariable=self.var_oa_key, show="•", width=40)
-        self.ent_oa_key.grid(row=1, column=4, sticky="we", **pad)
+        self.ent_oa_key.grid(row=1, column=5, sticky="we", **pad)
         self._models_by_backend: dict[str, str] = {"ollama": s.model, "llamacpp": s.llamacpp_model,
                                                    "openai": s.openai_model, "hf": s.hf_model}
         self._on_backend_change(initial=True)
 
         # --- sources ---
-        src = ttk.LabelFrame(left, text="Sources")
+        src = ttk.LabelFrame(left, text=t(self.lang, "sources"))
         src.pack(fill="x", **pad)
-        ttk.Button(src, text="📄 Un fichier…", command=self.add_file).pack(side="left", **pad)
-        ttk.Button(src, text="📑 Plusieurs fichiers…", command=self.add_files).pack(side="left", **pad)
-        ttk.Button(src, text="📁 Un dossier…", command=self.add_folder).pack(side="left", **pad)
-        ttk.Button(src, text="📋 Coller (Ctrl+V)", command=self.paste_image).pack(side="left", **pad)
+        ttk.Button(src, text=t(self.lang, "file_one"), command=self.add_file).pack(side="left", **pad)
+        ttk.Button(src, text=t(self.lang, "file_several"), command=self.add_files).pack(side="left", **pad)
+        ttk.Button(src, text=t(self.lang, "folder"), command=self.add_folder).pack(side="left", **pad)
+        ttk.Button(src, text=t(self.lang, "paste_btn"), command=self.paste_image).pack(side="left", **pad)
         self.bind_all("<Control-v>", self._on_ctrl_v)
         self.var_recursive = tk.BooleanVar(value=s.recursive)
-        ttk.Checkbutton(src, text="récursif", variable=self.var_recursive).pack(side="left", **pad)
+        ttk.Checkbutton(src, text=t(self.lang, "recursive"), variable=self.var_recursive).pack(side="left", **pad)
         ttk.Separator(src, orient="vertical").pack(side="left", fill="y", padx=8, pady=4)
-        ttk.Button(src, text="Retirer sélection", command=self.remove_selected).pack(side="left", **pad)
-        ttk.Button(src, text="Vider", command=self.clear_jobs).pack(side="left", **pad)
+        ttk.Button(src, text=t(self.lang, "remove_selected"), command=self.remove_selected).pack(side="left", **pad)
+        ttk.Button(src, text=t(self.lang, "clear"), command=self.clear_jobs).pack(side="left", **pad)
         self.lbl_count = ttk.Label(src, text="0 image")
         self.lbl_count.pack(side="right", **pad)
 
         # --- composed prompt ---
-        pf = ttk.LabelFrame(left, text="Prompt")
+        pf = ttk.LabelFrame(left, text=t(self.lang, "prompt"))
         pf.pack(fill="both", expand=True, **pad)
         row = ttk.Frame(pf)
         row.pack(fill="x", **pad)
-        ttk.Label(row, text="Type de caption :").pack(side="left")
+        ttk.Label(row, text=t(self.lang, "caption_type") + " :").pack(side="left")
         self.var_type = tk.StringVar(value=s.caption_type)
         cb = ttk.Combobox(row, textvariable=self.var_type, state="readonly", width=30, values=list(CAPTION_TYPES))
         cb.pack(side="left", padx=4)
-        ttk.Label(row, text="Longueur :").pack(side="left", padx=(12, 0))
+        ttk.Label(row, text=t(self.lang, "length") + " :").pack(side="left", padx=(12, 0))
         self.var_length = tk.StringVar(value=s.caption_length)
         cl = ttk.Combobox(row, textvariable=self.var_length, state="readonly", width=14, values=list(CAPTION_LENGTHS))
         cl.pack(side="left", padx=4)
         for w in (cb, cl):
             w.bind("<<ComboboxSelected>>", self._update_prompt_preview)
 
-        ttk.Label(pf, text="Options supplémentaires :").pack(anchor="w", padx=6)
+        ttk.Label(pf, text=t(self.lang, "extra_options") + " :").pack(anchor="w", padx=6)
         sf = ScrollFrame(pf, height=190)
         sf.pack(fill="x", padx=6)
         self.opt_vars: list[tuple[str, tk.BooleanVar]] = []
@@ -204,47 +216,47 @@ class App(tk.Tk):
 
         row = ttk.Frame(pf)
         row.pack(fill="x", **pad)
-        ttk.Label(row, text="Nom du personnage ({name}) :").pack(side="left")
+        ttk.Label(row, text=t(self.lang, "char_name") + " :").pack(side="left")
         self.var_name = tk.StringVar(value=s.name)
         self.var_name.trace_add("write", lambda *_: self._update_prompt_preview())
         ttk.Entry(row, textvariable=self.var_name, width=30).pack(side="left", padx=4)
-        ttk.Label(row, text="vide = « the main character »").pack(side="left", padx=4)
+        ttk.Label(row, text=t(self.lang, "name_empty_hint")).pack(side="left", padx=4)
 
-        ttk.Label(pf, text="Prompt personnalisé (remplace type / longueur / options si rempli) :").pack(anchor="w", padx=6)
+        ttk.Label(pf, text=t(self.lang, "custom_prompt") + " :").pack(anchor="w", padx=6)
         self.txt_custom = tk.Text(pf, height=3, wrap="word")
         self.txt_custom.pack(fill="x", padx=6)
         self.txt_custom.insert("1.0", s.custom_prompt)
         self.txt_custom.bind("<KeyRelease>", self._update_prompt_preview)
         self._text_widgets.append(self.txt_custom)
 
-        ttk.Label(pf, text="Prompt final envoyé au modèle :").pack(anchor="w", padx=6, pady=(4, 0))
+        ttk.Label(pf, text=t(self.lang, "final_prompt") + " :").pack(anchor="w", padx=6, pady=(4, 0))
         self.txt_preview = tk.Text(pf, height=4, wrap="word", state="disabled")
         self.txt_preview.pack(fill="both", expand=True, padx=6, pady=(0, 4))
         self._text_widgets.append(self.txt_preview)
 
         # --- output ---
-        of = ttk.LabelFrame(left, text="Sortie")
+        of = ttk.LabelFrame(left, text=t(self.lang, "output"))
         of.pack(fill="x", **pad)
         self.var_prefix = tk.StringVar(value=s.prefix)
         self.var_suffix = tk.StringVar(value=s.suffix)
         self.var_ext = tk.StringVar(value=s.extension)
         self.var_existing = tk.StringVar(value=s.existing)
         self.var_single = tk.BooleanVar(value=s.single_line)
-        ttk.Label(of, text="Préfixe (trigger) :").grid(row=0, column=0, sticky="w", **pad)
+        ttk.Label(of, text=t(self.lang, "prefix") + " :").grid(row=0, column=0, sticky="w", **pad)
         ttk.Entry(of, textvariable=self.var_prefix, width=24).grid(row=0, column=1, **pad)
-        ttk.Label(of, text="Suffixe :").grid(row=0, column=2, sticky="w", **pad)
+        ttk.Label(of, text=t(self.lang, "suffix") + " :").grid(row=0, column=2, sticky="w", **pad)
         ttk.Entry(of, textvariable=self.var_suffix, width=24).grid(row=0, column=3, **pad)
-        ttk.Label(of, text="Extension :").grid(row=0, column=4, sticky="w", **pad)
+        ttk.Label(of, text=t(self.lang, "extension") + " :").grid(row=0, column=4, sticky="w", **pad)
         ttk.Entry(of, textvariable=self.var_ext, width=8).grid(row=0, column=5, **pad)
-        ttk.Label(of, text="Captions existantes :").grid(row=1, column=0, sticky="w", **pad)
+        ttk.Label(of, text=t(self.lang, "existing_captions")).grid(row=1, column=0, sticky="w", **pad)
         rf = ttk.Frame(of)
         rf.grid(row=1, column=1, columnspan=3, sticky="w")
-        for txt, val in (("ignorer", "skip"), ("écraser", "overwrite"), ("ajouter à la suite", "append")):
-            ttk.Radiobutton(rf, text=txt, value=val, variable=self.var_existing).pack(side="left", padx=4)
-        ttk.Checkbutton(of, text="Une seule ligne", variable=self.var_single).grid(row=1, column=4, columnspan=2, sticky="w", **pad)
+        for key, val in (("existing_skip", "skip"), ("existing_overwrite", "overwrite"), ("existing_append", "append")):
+            ttk.Radiobutton(rf, text=t(self.lang, key), value=val, variable=self.var_existing).pack(side="left", padx=4)
+        ttk.Checkbutton(of, text=t(self.lang, "single_line"), variable=self.var_single).grid(row=1, column=4, columnspan=2, sticky="w", **pad)
 
         # --- model / perf ---
-        mf = ttk.LabelFrame(left, text="Modèle")
+        mf = ttk.LabelFrame(left, text=t(self.lang, "model_section"))
         mf.pack(fill="x", **pad)
         self.var_temp = tk.DoubleVar(value=s.temperature)
         self.var_maxtok = tk.IntVar(value=s.max_tokens)
@@ -252,33 +264,33 @@ class App(tk.Tk):
         self.var_keep = tk.StringVar(value=str(s.keep_alive))
         self.var_maxside = tk.IntVar(value=s.max_side)
         self.var_cpu = tk.BooleanVar(value=s.cpu_only)
-        ttk.Label(mf, text="Température :").grid(row=0, column=0, sticky="w", **pad)
+        ttk.Label(mf, text=t(self.lang, "temperature") + " :").grid(row=0, column=0, sticky="w", **pad)
         ttk.Spinbox(mf, from_=0.0, to=1.5, increment=0.1, textvariable=self.var_temp, width=6).grid(row=0, column=1, **pad)
-        ttk.Label(mf, text="keep_alive (0 = décharger) :").grid(row=0, column=2, sticky="w", **pad)
+        ttk.Label(mf, text=t(self.lang, "keep_alive") + " :").grid(row=0, column=2, sticky="w", **pad)
         ttk.Entry(mf, textvariable=self.var_keep, width=8).grid(row=0, column=3, **pad)
-        ttk.Label(mf, text="Côté max px (0 = brut) :").grid(row=0, column=4, sticky="w", **pad)
+        ttk.Label(mf, text=t(self.lang, "max_side") + " :").grid(row=0, column=4, sticky="w", **pad)
         sb = ttk.Spinbox(mf, from_=0, to=4096, increment=128, textvariable=self.var_maxside, width=7)
         sb.grid(row=0, column=5, **pad)
         if Image is None:
             sb.configure(state="disabled")
-            ttk.Label(mf, text="(pip install pillow)").grid(row=0, column=6, sticky="w")
-        ttk.Checkbutton(mf, text="Forcer CPU", variable=self.var_cpu).grid(row=0, column=7, sticky="w", **pad)
-        ttk.Label(mf, text="Tokens max (0 = illimité) :").grid(row=1, column=0, sticky="w", **pad)
+            ttk.Label(mf, text=t(self.lang, "pillow_missing")).grid(row=0, column=6, sticky="w")
+        ttk.Checkbutton(mf, text=t(self.lang, "force_cpu"), variable=self.var_cpu).grid(row=0, column=7, sticky="w", **pad)
+        ttk.Label(mf, text=t(self.lang, "max_tokens") + " :").grid(row=1, column=0, sticky="w", **pad)
         ttk.Spinbox(mf, from_=0, to=8192, increment=256, textvariable=self.var_maxtok, width=6).grid(row=1, column=1, **pad)
-        ttk.Label(mf, text="borne la génération : un modèle qui divague est coupé au lieu de bloquer").grid(
+        ttk.Label(mf, text=t(self.lang, "maxtok_hint")).grid(
             row=1, column=2, columnspan=5, sticky="w", **pad)
-        ttk.Checkbutton(mf, text="Désactiver le thinking", variable=self.var_nothink).grid(row=1, column=7, sticky="w", **pad)
+        ttk.Checkbutton(mf, text=t(self.lang, "no_think"), variable=self.var_nothink).grid(row=1, column=7, sticky="w", **pad)
 
         # --- controls ---
         ctl = ttk.Frame(left)
         ctl.pack(fill="x", **pad)
-        self.btn_start = ttk.Button(ctl, text="▶ Captionner tout", command=lambda: self.start(None))
+        self.btn_start = ttk.Button(ctl, text=t(self.lang, "caption_all_start"), command=lambda: self.start(None))
         self.btn_start.pack(side="left", **pad)
-        self.btn_sel = ttk.Button(ctl, text="▶ Captionner la sélection", command=self.start_selected)
+        self.btn_sel = ttk.Button(ctl, text=t(self.lang, "caption_selected_start"), command=self.start_selected)
         self.btn_sel.pack(side="left", **pad)
-        self.btn_stop = ttk.Button(ctl, text="■ Arrêter", command=self.stop, state="disabled")
+        self.btn_stop = ttk.Button(ctl, text=t(self.lang, "stop_btn"), command=self.stop, state="disabled")
         self.btn_stop.pack(side="left", **pad)
-        ttk.Button(ctl, text="🌓 Mode sombre", command=self.toggle_theme).pack(side="right", **pad)
+        ttk.Button(ctl, text=t(self.lang, "dark_mode_btn"), command=self.toggle_theme).pack(side="right", **pad)
         self.progress = ttk.Progressbar(ctl, mode="determinate", maximum=1000)
         self.progress.pack(side="left", fill="x", expand=True, **pad)
         self.lbl_progress = ttk.Label(ctl, text="")
@@ -291,13 +303,13 @@ class App(tk.Tk):
         self._text_widgets.append(self.log)
 
         # ================= right column: images =================
-        lf = ttk.LabelFrame(right, text="Images")
+        lf = ttk.LabelFrame(right, text=t(self.lang, "images"))
         lf.pack(fill="both", expand=True, **pad)
         cols = ("file", "status", "time")
         self.tree = ttk.Treeview(lf, columns=cols, show="headings", selectmode="extended", height=10)
-        self.tree.heading("file", text="Fichier")
-        self.tree.heading("status", text="Statut")
-        self.tree.heading("time", text="Durée")
+        self.tree.heading("file", text=t(self.lang, "col_file"))
+        self.tree.heading("status", text=t(self.lang, "col_status"))
+        self.tree.heading("time", text=t(self.lang, "col_time"))
         self.tree.column("file", width=340, anchor="w")
         self.tree.column("status", width=80, anchor="center")
         self.tree.column("time", width=60, anchor="center")
@@ -307,21 +319,21 @@ class App(tk.Tk):
         vsb.pack(side="right", fill="y")
         self.tree.bind("<<TreeviewSelect>>", self._on_select)
 
-        pv = ttk.LabelFrame(right, text="Aperçu")
+        pv = ttk.LabelFrame(right, text=t(self.lang, "preview"))
         pv.pack(fill="both", expand=True, **pad)
         self.canvas = tk.Canvas(pv, height=300, highlightthickness=0)
         self.canvas.pack(fill="both", expand=True, padx=4, pady=4)
         self.canvas.bind("<Configure>", lambda e: self._show_preview())
 
-        cf = ttk.LabelFrame(right, text="Caption (éditable)")
+        cf = ttk.LabelFrame(right, text=t(self.lang, "caption_editable"))
         cf.pack(fill="both", expand=True, **pad)
         self.txt_caption = tk.Text(cf, height=7, wrap="word")
         self.txt_caption.pack(fill="both", expand=True, padx=6, pady=4)
         self._text_widgets.append(self.txt_caption)
         bf = ttk.Frame(cf)
         bf.pack(fill="x", padx=6, pady=(0, 4))
-        ttk.Button(bf, text="▶ Captionner cette image", command=self.start_current).pack(side="left")
-        ttk.Button(bf, text="💾 Enregistrer la caption", command=self.save_caption).pack(side="left", padx=6)
+        ttk.Button(bf, text=t(self.lang, "caption_this_start"), command=self.start_current).pack(side="left")
+        ttk.Button(bf, text=t(self.lang, "save_caption_btn"), command=self.save_caption).pack(side="left", padx=6)
         self.lbl_caption_file = ttk.Label(bf, text="")
         self.lbl_caption_file.pack(side="left", padx=6)
 
@@ -427,6 +439,7 @@ class App(tk.Tk):
             max_side=int(self.var_maxside.get() or 0),
             cpu_only=self.var_cpu.get(),
             dark=self.settings.dark,
+            language=self.lang,
             paste_dir=self.settings.paste_dir,
             vision_blocklist=list(self.settings.vision_blocklist),
         ).normalized()
@@ -442,7 +455,7 @@ class App(tk.Tk):
             dur = f"{time.time() - job.started:.0f}s…"
         else:
             dur = f"{job.duration:.1f}s" if job.duration else ""
-        self.tree.item(str(idx), values=(str(job.path), job.status, dur), tags=(tag,))
+        self.tree.item(str(idx), values=(str(job.path), status_label(self.lang, job.status), dur), tags=(tag,))
 
     def _selected_indices(self) -> list[int]:
         return [int(i) for i in self.tree.selection()]
@@ -475,9 +488,9 @@ class App(tk.Tk):
         path = self._preview_path
         self.canvas.delete("all")
         w, h = max(self.canvas.winfo_width(), 50), max(self.canvas.winfo_height(), 50)
-        t = getattr(self, "_theme", THEMES["light"])
+        th = getattr(self, "_theme", THEMES["light"])
         if path is None:
-            self.canvas.create_text(w / 2, h / 2, text="Aucune image sélectionnée", fill=t["muted"])
+            self.canvas.create_text(w / 2, h / 2, text=t(self.lang, "no_image_selected"), fill=th["muted"])
             return
         try:
             if Image is not None:
@@ -490,12 +503,13 @@ class App(tk.Tk):
                 self._preview_img = img.subsample(f, f)
             self.canvas.create_image(w / 2, h / 2, image=self._preview_img)
         except Exception as e:  # noqa: BLE001
-            self.canvas.create_text(w / 2, h / 2, text=f"Aperçu impossible\n{e}", fill=t["muted"], justify="center")
+            self.canvas.create_text(w / 2, h / 2, text=f"{t(self.lang, 'preview_failed')}\n{e}",
+                                    fill=th["muted"], justify="center")
 
     def save_caption(self):
         idx = self._current_index()
         if idx is None:
-            messagebox.showinfo(APP_TITLE, "Sélectionne une image dans la liste.")
+            messagebox.showinfo(APP_TITLE, t(self.lang, "select_image_first"))
             return
         job = self.jobs[idx]
         text = self.txt_caption.get("1.0", "end").strip()
@@ -505,14 +519,24 @@ class App(tk.Tk):
         if job.status != "erreur":
             job.status = "ok"
         self._refresh_row(idx)
-        self.lbl_caption_file.configure(text=out.name + " (existe)")
-        self._log(f"💾 {out.name} enregistré.")
+        self.lbl_caption_file.configure(text=out.name + t(self.lang, "exists_tag"))
+        self._log(t(self.lang, "saved_file", name=out.name))
 
     # ---- backend / models ------------------------------------------------ #
     @property
     def backend(self) -> str:
         label = self.var_backend_label.get()
-        return next((b for b, l in BACKEND_LABELS.items() if l == label), "ollama")
+        return next((b for b, l in backend_labels(self.lang).items() if l == label), "ollama")
+
+    def _on_language_change(self) -> None:
+        """The combobox picks a display name: save the code, restart to apply."""
+        code = next((c for c, name in language_options(self.lang).items()
+                     if name == self.var_lang.get()), self.lang)
+        if code == self.lang:
+            return
+        self.settings.language = code
+        self.settings.save()
+        messagebox.showinfo(APP_TITLE, t(self.lang, "lang_restart_note"))
 
     def _on_backend_change(self, initial: bool = False):
         b = self.backend
@@ -558,9 +582,11 @@ class App(tk.Tk):
         if b != self.backend:
             return
         if error:
-            self.lbl_conn.configure(text="✖ hors ligne" if b in ("ollama", "openai") else "✖ erreur")
-            what = {"ollama": "Impossible de joindre Ollama", "openai": "Serveur OpenAI injoignable"}.get(b, "Erreur")
-            self._log(f"{what} : {error}")
+            self.lbl_conn.configure(text=t(self.lang, "offline") if b in ("ollama", "openai")
+                                    else t(self.lang, "error_short"))
+            what = {"ollama": t(self.lang, "cannot_reach_ollama"),
+                    "openai": t(self.lang, "cannot_reach_openai")}.get(b, t(self.lang, "error_generic"))
+            self._log(t(self.lang, "what_log", what=what, e=error))
             self.cmb_model["values"] = []
             return
         self.cmb_model["values"] = models
@@ -570,30 +596,31 @@ class App(tk.Tk):
             self._models_by_backend[b] = self.var_model.get()
             if b == "llamacpp":
                 have = self._lc_registry().list()
-                self.lbl_conn.configure(text=f"✔ {len(have)} modèle(s) local(aux)" if have
-                                        else "modèle par défaut téléchargé au 1er lancement (≈ 2,9 Go)")
+                self.lbl_conn.configure(text=t(self.lang, "lc_local_count", n=len(have)) if have
+                                        else t(self.lang, "lc_default_note"))
             elif b == "openai":
-                self.lbl_conn.configure(text=f"✔ {len(models)} modèle(s) : choisis un modèle vision")
+                self.lbl_conn.configure(text=t(self.lang, "openai_choose", n=len(models)))
             else:
-                self.lbl_conn.configure(text=f"✔ {len(models)} modèle(s) vision")
+                self.lbl_conn.configure(text=t(self.lang, "vision_count", n=len(models)))
         else:
-            self.lbl_conn.configure(text="aucun modèle" if b == "openai" else "aucun modèle vision")
+            self.lbl_conn.configure(text=t(self.lang, "no_models") if b == "openai"
+                                    else t(self.lang, "no_vision_models"))
             if b == "ollama":
-                self._log("Aucun modèle vision trouvé. Exemple : `ollama pull qwen3-vl:8b`.")
+                self._log(t(self.lang, "no_vision_found"))
 
     # ---- llama.cpp model manager ----------------------------------------- #
     def open_model_manager(self):
         reg = self._lc_registry()
         win = tk.Toplevel(self)
-        win.title("Modèles llama.cpp (sans Ollama)")
+        win.title(t(self.lang, "lc_manager_title"))
         win.geometry("720x460")
         win.transient(self)
         pad = {"padx": 6, "pady": 4}
-        ttk.Label(win, text=f"Dossier : {reg.models_dir}").pack(anchor="w", **pad)
+        ttk.Label(win, text=t(self.lang, "folder_label", path=reg.models_dir)).pack(anchor="w", **pad)
         lb = tk.Listbox(win, height=8)
         lb.pack(fill="both", expand=True, padx=6)
-        t = getattr(self, "_theme", THEMES["light"])
-        lb.configure(bg=t["field"], fg=t["fg"], selectbackground=t["sel"])
+        th = getattr(self, "_theme", THEMES["light"])
+        lb.configure(bg=th["field"], fg=th["fg"], selectbackground=th["sel"])
 
         def fill():
             lb.delete(0, "end")
@@ -604,24 +631,25 @@ class App(tk.Tk):
 
         def run(label, fn):
             def worker():
-                self.ui_queue.put(("log", f"▶ {label}…"))
+                self.ui_queue.put(("log", t(self.lang, "act_start", label=label)))
                 try:
                     fn(lambda m: self.ui_queue.put(("log", m)))
-                    self.ui_queue.put(("log", f"✔ {label} terminé"))
+                    self.ui_queue.put(("log", t(self.lang, "act_done", label=label)))
                 except Exception as e:  # noqa: BLE001
-                    self.ui_queue.put(("log", f"✖ {label} : {e}"))
+                    self.ui_queue.put(("log", t(self.lang, "act_fail", label=label, e=e)))
                 self.after(0, fill)
             threading.Thread(target=worker, daemon=True).start()
 
         row1 = ttk.Frame(win); row1.pack(fill="x", **pad)
-        ttk.Label(row1, text="Télécharger (Hugging Face) :").pack(side="left")
+        ttk.Label(row1, text=t(self.lang, "download_hf") + " :").pack(side="left")
         var_known = tk.StringVar(value=LC_DEFAULT["name"])
         ttk.Combobox(row1, textvariable=var_known, state="readonly", width=34, values=list(LC_KNOWN)).pack(side="left", padx=4)
-        ttk.Button(row1, text="Télécharger", command=lambda: run(
-            f"téléchargement {var_known.get()}", lambda log: reg.add_known(var_known.get(), log))).pack(side="left")
+        ttk.Button(row1, text=t(self.lang, "download"), command=lambda: run(
+            t(self.lang, "act_download", name=var_known.get()),
+            lambda log: reg.add_known(var_known.get(), log))).pack(side="left")
 
         row2 = ttk.Frame(win); row2.pack(fill="x", **pad)
-        ttk.Label(row2, text="Importer depuis Ollama :").pack(side="left")
+        ttk.Label(row2, text=t(self.lang, "import_from_ollama") + " :").pack(side="left")
         var_oll = tk.StringVar()
         cmb_oll = ttk.Combobox(row2, textvariable=var_oll, state="readonly", width=44)
         cmb_oll.pack(side="left", padx=4)
@@ -631,27 +659,31 @@ class App(tk.Tk):
                 var_oll.set(cmb_oll["values"][0])
         except Exception:
             pass
-        ttk.Button(row2, text="Importer", command=lambda: var_oll.get() and run(
-            f"import {var_oll.get()}", lambda log: reg.import_from_ollama(var_oll.get(), None, log))).pack(side="left")
+        ttk.Button(row2, text=t(self.lang, "import"), command=lambda: var_oll.get() and run(
+            t(self.lang, "act_import", name=var_oll.get()),
+            lambda log: reg.import_from_ollama(var_oll.get(), None, log))).pack(side="left")
 
         row3 = ttk.Frame(win); row3.pack(fill="x", **pad)
         def selected():
             sel = lb.curselection()
             return lb.get(sel[0]).split("   ")[0] if sel else ""
-        ttk.Button(row3, text="Utiliser", command=lambda: (self._models_by_backend.__setitem__("llamacpp", selected()),
+        ttk.Button(row3, text=t(self.lang, "use"), command=lambda: (self._models_by_backend.__setitem__("llamacpp", selected()),
                                                             self.var_model.set(selected()))).pack(side="left")
-        ttk.Button(row3, text="Mettre à jour (Hugging Face)", command=lambda: selected() and run(
-            f"mise à jour {selected()}", lambda log: reg.update_from_source(selected(), log))).pack(side="left", padx=4)
-        ttk.Button(row3, text="Supprimer", command=lambda: selected() and messagebox.askyesno(
-            APP_TITLE, f"Supprimer {selected()} ?") and (reg.remove(selected()), fill())).pack(side="left", padx=4)
+        ttk.Button(row3, text=t(self.lang, "update"), command=lambda: selected() and run(
+            t(self.lang, "act_update", name=selected()),
+            lambda log: reg.update_from_source(selected(), log))).pack(side="left", padx=4)
+        ttk.Button(row3, text=t(self.lang, "delete"), command=lambda: selected() and messagebox.askyesno(
+            APP_TITLE, t(self.lang, "delete_confirm", name=selected()))
+            and (reg.remove(selected()), fill())).pack(side="left", padx=4)
         ttk.Separator(row3, orient="vertical").pack(side="left", fill="y", padx=8)
         binary = ServerBinary(reg.models_dir.parent, self.settings.llamacpp_build)
         cur = binary.current()
-        ttk.Label(row3, text=f"llama-server : {cur['tag'] + ' ' + cur['build'] if cur else 'non installé (auto au 1er lancement)'}").pack(side="left")
-        ttk.Button(row3, text="Mettre à jour llama-server", command=lambda: run(
-            "mise à jour llama-server", lambda log: binary.update(log))).pack(side="left", padx=4)
-        ttk.Label(win, text="Les téléchargements et imports s'affichent dans le journal de la fenêtre principale.",
-                  foreground=t["muted"]).pack(anchor="w", **pad)
+        ttk.Label(row3, text=t(self.lang, "srv_status", v=cur["tag"] + " " + cur["build"] if cur
+                               else t(self.lang, "not_installed"))).pack(side="left")
+        ttk.Button(row3, text=t(self.lang, "update_server"), command=lambda: run(
+            t(self.lang, "act_update_server"), lambda log: binary.update(log))).pack(side="left", padx=4)
+        ttk.Label(win, text=t(self.lang, "downloads_in_main_log"),
+                  foreground=th["muted"]).pack(anchor="w", **pad)
         fill()
 
     # ---- sources --------------------------------------------------------- #
@@ -664,34 +696,34 @@ class App(tk.Tk):
                 continue
             self.jobs.append(Job(img))
             idx = len(self.jobs) - 1
-            self.tree.insert("", "end", iid=str(idx), values=(str(img), "en attente", ""))
+            self.tree.insert("", "end", iid=str(idx),
+                             values=(str(img), status_label(self.lang, "en attente"), ""))
             added += 1
         self._update_count()
-        self._log(f"{added} image(s) ajoutée(s) ({len(images) - added} doublon(s) ignoré(s)).")
+        self._log(t(self.lang, "added_log_dup", added=added, dup=len(images) - added))
         if added and not self.tree.selection():
             first = str(len(self.jobs) - added)
             self.tree.selection_set(first)
             self.tree.see(first)
 
     def add_file(self):
-        f = filedialog.askopenfilename(title="Choisir une image", filetypes=self._filetypes())
+        f = filedialog.askopenfilename(title=t(self.lang, "choose_image"), filetypes=self._filetypes())
         if f:
             self._add_paths([Path(f)])
 
     def add_files(self):
-        fs = filedialog.askopenfilenames(title="Choisir des images", filetypes=self._filetypes())
+        fs = filedialog.askopenfilenames(title=t(self.lang, "choose_images"), filetypes=self._filetypes())
         if fs:
             self._add_paths([Path(f) for f in fs])
 
     def add_folder(self):
-        d = filedialog.askdirectory(title="Choisir un dossier d'images")
+        d = filedialog.askdirectory(title=t(self.lang, "choose_folder"))
         if d:
             self._add_paths([Path(d)])
 
-    @staticmethod
-    def _filetypes():
+    def _filetypes(self):
         pat = " ".join(f"*{e}" for e in sorted(IMAGE_EXTS))
-        return [("Images", pat), ("Tous les fichiers", "*.*")]
+        return [(t(self.lang, "filetype_images"), pat), (t(self.lang, "filetype_all"), "*.*")]
 
     # ---- paste from clipboard -------------------------------------------- #
     def _on_ctrl_v(self, event):
@@ -710,13 +742,13 @@ class App(tk.Tk):
             try:
                 data = ImageGrab.grabclipboard()
             except Exception as e:  # noqa: BLE001
-                self._log(f"Presse-papiers illisible : {e}")
+                self._log(t(self.lang, "clipboard_unreadable", e=e))
         if isinstance(data, list):                       # files copied in the explorer
             paths = [Path(p) for p in data]
         elif data is not None and Image is not None and isinstance(data, Image.Image):
             out = save_pasted_image(data, self.settings.paste_path)
             paths = [out]
-            self._log(f"Image collée enregistrée : {out}")
+            self._log(t(self.lang, "pasted_saved", out=out))
         else:                                            # text: file path(s)
             try:
                 txt = self.clipboard_get()
@@ -727,9 +759,9 @@ class App(tk.Tk):
                 if line.strip() and p.exists():
                     paths.append(p)
         if not paths:
-            msg = "Aucune image dans le presse-papiers."
+            msg = t(self.lang, "no_clipboard_image")
             if ImageGrab is None:
-                msg += " Installe Pillow (pip install pillow) pour coller des captures d'écran."
+                msg += t(self.lang, "clipboard_pillow_hint")
             self._log(msg)
             return
         self._add_paths(paths)
@@ -768,14 +800,14 @@ class App(tk.Tk):
     def start_selected(self):
         sel = self._selected_indices()
         if not sel:
-            messagebox.showinfo(APP_TITLE, "Sélectionne une ou plusieurs images dans la liste.")
+            messagebox.showinfo(APP_TITLE, t(self.lang, "select_one_or_more"))
             return
         self.start(sel)
 
     def start_current(self):
         idx = self._current_index()
         if idx is None:
-            messagebox.showinfo(APP_TITLE, "Sélectionne une image dans la liste.")
+            messagebox.showinfo(APP_TITLE, t(self.lang, "select_image_first"))
             return
         self.start([idx], force=True)  # explicitly requested: always overwrite
 
@@ -784,10 +816,10 @@ class App(tk.Tk):
             return
         s = self._collect_settings()
         if not active_model(s) and s.backend in ("ollama", "openai"):
-            messagebox.showwarning(APP_TITLE, "Sélectionne un modèle vision.")
+            messagebox.showwarning(APP_TITLE, t(self.lang, "select_vision_model"))
             return
         if not self.jobs:
-            messagebox.showwarning(APP_TITLE, "Ajoute au moins une image ou un dossier.")
+            messagebox.showwarning(APP_TITLE, t(self.lang, "add_at_least_one"))
             return
         if indices is None:
             indices = list(range(len(self.jobs)))
@@ -798,15 +830,16 @@ class App(tk.Tk):
         self.btn_stop.configure(state="normal")
         self.progress.configure(value=0)
         self.lbl_progress.configure(text="0%")
-        self.lbl_status.configure(text="démarrage…")
-        self._log(f"Démarrage : {len(indices)} image(s) · {BACKEND_LABELS[s.backend]} · « {active_model(s) or 'défaut'} »"
-                  f"{'' if Image else ' (Pillow absent : images envoyées brutes)'}.")
+        self.lbl_status.configure(text=t(self.lang, "starting"))
+        self._log(t(self.lang, "start_log", n=len(indices), backend=backend_labels(self.lang)[s.backend],
+                    model=active_model(s) or t(self.lang, "default_model"),
+                    pillow="" if Image else t(self.lang, "pillow_absent")))
         self.captioner.start(self.jobs, indices, s, force)
 
     def stop(self):
         if self.captioner.is_running():
             self.captioner.stop()
-            self._log("Arrêt demandé, fin de l'image en cours…")
+            self._log(t(self.lang, "stop_requested"))
 
     # ---- UI loop --------------------------------------------------------- #
     def _poll_ui_queue(self):
@@ -833,7 +866,8 @@ class App(tk.Tk):
                             text=job.path.with_suffix(self.settings.extension).name + " (existe)")
                 elif ev[0] == "phase":
                     if ev[2] == "chargement":
-                        self._log(f"Chargement du modèle « {active_model(self.settings) or 'défaut'} »…")
+                        self._log(t(self.lang, "loading_model_log",
+                                    model=active_model(self.settings) or t(self.lang, "default_model")))
                 elif ev[0] == "log":
                     self._log(ev[1])
                 elif ev[0] == "done":
@@ -866,14 +900,16 @@ class App(tk.Tk):
         self.progress.configure(value=int(snap["fraction"] * 1000))
         self.lbl_progress.configure(text=f"{snap['fraction'] * 100:.0f}%")
         self.lbl_status.configure(text=snap["text"])
-        self._log(f"{'Arrêté' if stopped else 'Terminé'} : {ok} ok, {skip} ignoré(s), {err} erreur(s) · {snap['text']}")
+        self._log(t(self.lang, "done_summary",
+                      state=t(self.lang, "done_stopped" if stopped else "done_finished"),
+                      ok=ok, skip=skip, err=err) + f" · {snap['text']}")
         for b in (self.btn_start, self.btn_sel):
             b.configure(state="normal")
         self.btn_stop.configure(state="disabled")
 
     def _on_close(self):
         if self.captioner.is_running():
-            if not messagebox.askyesno(APP_TITLE, "Un traitement est en cours. Quitter quand même ?"):
+            if not messagebox.askyesno(APP_TITLE, t(self.lang, "quit_confirm")):
                 return
             self.captioner.stop()
         try:
@@ -893,6 +929,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--port", type=int, default=8080, help="web UI port (default 8080)")
     ap.add_argument("--host", default="127.0.0.1", help="web UI host (default 127.0.0.1; 0.0.0.0 to expose on the LAN)")
     ap.add_argument("--no-browser", action="store_true", help="web UI: do not open the browser automatically")
+    ap.add_argument("--lang", choices=["fr", "en"], default="",
+                    help="UI language (default: the one saved in settings.json, fr)")
     a = ap.parse_args(argv)
     if a.ui == "web":
         try:
@@ -901,7 +939,7 @@ def main(argv: list[str] | None = None) -> None:
             sys.exit(f"NiceGUI is not installed ({e}). Run: pip install nicegui")
         webui.main(host=a.host, port=a.port, show=not a.no_browser)
     else:
-        App().mainloop()
+        App(lang=a.lang or None).mainloop()
 
 
 if __name__ == "__main__":
