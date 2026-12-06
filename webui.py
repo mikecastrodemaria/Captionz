@@ -21,11 +21,12 @@ from pathlib import Path
 from nicegui import run, ui
 
 from captionz_core import (
-    APP_TITLE, BACKEND_LABELS, BACKENDS, CAPTION_LENGTHS, CAPTION_TYPES, DEFAULT_OLLAMA_URL, DEFAULT_OPENAI_URL,
+    APP_TITLE, BACKENDS, CAPTION_LENGTHS, CAPTION_TYPES, DEFAULT_OLLAMA_URL, DEFAULT_OPENAI_URL,
     EXTRA_OPTIONS, IMAGE_EXTS, Captioner, Job, OllamaClient, OpenAIBackend, Settings, active_model, collect_images, save_pasted_image,
 )
 from captionz_llamacpp import DEFAULT_DIR as LC_DIR, DEFAULT_MODEL as LC_DEFAULT, KNOWN_MODELS as LC_KNOWN, \
-    ModelRegistry, ServerBinary
+    ModelRegistry, ServerBinary, set_language as lc_set_language
+from i18n import backend_labels, language_options, status_label, t
 
 try:
     from PIL import Image
@@ -36,6 +37,9 @@ STATUS_COLOR = {"ok": "text-green-7", "erreur": "text-red-7", "ignoré": "text-a
 
 # ---- module state (single user) -------------------------------------------- #
 settings = Settings.load()
+LANG = settings.language                    # UI language, refreshed by build() on language change
+BL = backend_labels(LANG)                   # localized backend labels
+lc_set_language(LANG)
 jobs: list[Job] = []
 captioner = Captioner()
 W: dict[str, object] = {}   # widgets
@@ -84,6 +88,7 @@ def collect_settings() -> Settings:
         max_side=int(W["maxside"].value or 0),
         cpu_only=W["cpu"].value,
         dark=bool(W["dark"].value),
+        language=settings.language,
         paste_dir=settings.paste_dir,
         vision_blocklist=list(settings.vision_blocklist),
     ).normalized()
@@ -103,7 +108,8 @@ def row_of(idx: int) -> dict:
         t = f"{time.time() - j.started:.0f}s…"
     else:
         t = f"{j.duration:.1f}s" if j.duration else ""
-    return {"id": idx, "file": str(j.path), "name": j.path.name, "status": j.status, "time": t}
+    return {"id": idx, "file": str(j.path), "name": j.path.name, "status": status_label(LANG, j.status),
+            "status_key": j.status, "time": t}
 
 
 def refresh_table(keep_selection: bool = True) -> None:
@@ -166,7 +172,7 @@ def add_paths(paths: list[Path]) -> None:
             jobs.append(Job(img))
             added += 1
     refresh_table()
-    log(f"{added} image(s) ajoutée(s) ({len(images) - added} doublon(s) ignoré(s)).")
+    log(t(LANG, "added_log_dup", added=added, dup=len(images) - added))
     if added:
         W["table"].selected = [W["table"].rows[-1]]
         W["table"].update()
@@ -207,11 +213,12 @@ async def refresh_models() -> None:
             from captionz_hf import HF_MODELS
             models = list(HF_MODELS)
     except Exception as e:  # noqa: BLE001
-        W["conn"].text = "✖ hors ligne" if b in ("ollama", "openai") else "✖ erreur"
+        W["conn"].text = t(LANG, "offline") if b in ("ollama", "openai") else t(LANG, "error_short")
         W["model"].options = []
         W["model"].update()
-        what = {"ollama": "Impossible de joindre Ollama", "openai": "Serveur OpenAI injoignable"}.get(b, "Erreur")
-        log(f"{what} : {e}")
+        what = {"ollama": t(LANG, "cannot_reach_ollama"), "openai": t(LANG, "cannot_reach_openai")}.get(
+            b, t(LANG, "error_generic"))
+        log(t(LANG, "what_log", what=what, e=e))
         return
     W["model"].options = models
     if models:
@@ -220,15 +227,16 @@ async def refresh_models() -> None:
         MODELS_BY_BACKEND[b] = W["model"].value
         if b == "llamacpp":
             have = lc_registry().list()
-            W["conn"].text = f"✔ {len(have)} modèle(s) local(aux)" if have else "modèle par défaut téléchargé au 1er lancement (≈ 2,9 Go)"
+            W["conn"].text = (t(LANG, "lc_local_count", n=len(have)) if have
+                              else t(LANG, "lc_default_note"))
         elif b == "openai":
-            W["conn"].text = f"✔ {len(models)} modèle(s) : choisis un modèle vision"
+            W["conn"].text = t(LANG, "openai_choose", n=len(models))
         else:
-            W["conn"].text = f"✔ {len(models)} modèle(s) vision"
+            W["conn"].text = t(LANG, "vision_count", n=len(models))
     else:
-        W["conn"].text = "aucun modèle" if b == "openai" else "aucun modèle vision"
+        W["conn"].text = t(LANG, "no_models") if b == "openai" else t(LANG, "no_vision_models")
         if b == "ollama":
-            log("Aucun modèle vision trouvé. Exemple : ollama pull qwen3-vl:8b")
+            log(t(LANG, "no_vision_found"))
     W["model"].update()
 
 
@@ -236,11 +244,11 @@ def open_model_manager() -> None:
     reg = lc_registry()
     binary = ServerBinary(reg.models_dir.parent, settings.llamacpp_build)
     with ui.dialog() as dlg, ui.card().classes("w-[760px]"):
-        ui.label("Modèles llama.cpp (sans Ollama)").classes("text-lg font-semibold")
-        ui.label(f"Dossier : {reg.models_dir}").classes("text-sm opacity-70")
-        table = ui.table(columns=[{"name": "name", "label": "Modèle", "field": "name", "align": "left"},
-                                  {"name": "source", "label": "Source", "field": "source", "align": "left"},
-                                  {"name": "origin", "label": "Origine", "field": "origin", "align": "left"}],
+        ui.label(t(LANG, "lc_manager_title")).classes("text-lg font-semibold")
+        ui.label(t(LANG, "folder_label", path=reg.models_dir)).classes("text-sm opacity-70")
+        table = ui.table(columns=[{"name": "name", "label": t(LANG, "model"), "field": "name", "align": "left"},
+                                  {"name": "source", "label": t(LANG, "col_source"), "field": "source", "align": "left"},
+                                  {"name": "origin", "label": t(LANG, "col_origin"), "field": "origin", "align": "left"}],
                          rows=[], row_key="name", selection="single").classes("w-full").props("dense")
 
         def fill():
@@ -248,30 +256,31 @@ def open_model_manager() -> None:
                            "origin": reg.info(m).get("repo") or reg.info(m).get("ollama_name") or ""} for m in reg.list()]
             table.update()
             cur = binary.current()
-            srv.text = f"llama-server : {cur['tag'] + ' ' + cur['build'] if cur else 'non installé (auto au 1er lancement)'}"
+            srv.text = t(LANG, "srv_status", v=cur["tag"] + " " + cur["build"] if cur
+                         else t(LANG, "not_installed"))
 
         async def act(label, fn):
-            log(f"▶ {label}…")
+            log(t(LANG, "act_start", label=label))
             try:
                 await run.io_bound(fn, log)
-                log(f"✔ {label} terminé")
+                log(t(LANG, "act_done", label=label))
             except Exception as e:  # noqa: BLE001
-                log(f"✖ {label} : {e}")
+                log(t(LANG, "act_fail", label=label, e=e))
             fill()
             await refresh_models()
 
         with ui.row().classes("w-full items-end gap-2"):
-            known = ui.select(list(LC_KNOWN), value=LC_DEFAULT["name"], label="Télécharger (Hugging Face)").classes("w-80")
-            ui.button("Télécharger", icon="download", on_click=lambda: act(f"téléchargement {known.value}",
-                                                                          lambda lg: reg.add_known(known.value, lg)))
+            known = ui.select(list(LC_KNOWN), value=LC_DEFAULT["name"], label=t(LANG, "download_hf")).classes("w-80")
+            ui.button(t(LANG, "download"), icon="download", on_click=lambda: act(t(LANG, "act_download", name=known.value),
+                                                                                lambda lg: reg.add_known(known.value, lg)))
         with ui.row().classes("w-full items-end gap-2"):
             try:
                 oll = reg.ollama_vision_models()
             except Exception:
                 oll = []
-            sel_oll = ui.select(oll, value=oll[0] if oll else None, label="Importer depuis Ollama").classes("w-96")
-            ui.button("Importer", icon="input", on_click=lambda: sel_oll.value and act(
-                f"import {sel_oll.value}", lambda lg: reg.import_from_ollama(sel_oll.value, None, lg)))
+            sel_oll = ui.select(oll, value=oll[0] if oll else None, label=t(LANG, "import_from_ollama")).classes("w-96")
+            ui.button(t(LANG, "import"), icon="input", on_click=lambda: sel_oll.value and act(
+                t(LANG, "act_import", name=sel_oll.value), lambda lg: reg.import_from_ollama(sel_oll.value, None, lg)))
         with ui.row().classes("w-full items-center gap-2"):
             def selected():
                 return table.selected[0]["name"] if table.selected else ""
@@ -281,15 +290,15 @@ def open_model_manager() -> None:
                     W["model"].value = selected()
                     W["model"].update()
                     dlg.close()
-            ui.button("Utiliser", icon="check", on_click=use)
-            ui.button("Mettre à jour", icon="sync", on_click=lambda: selected() and act(
-                f"mise à jour {selected()}", lambda lg: reg.update_from_source(selected(), lg))).props("flat")
-            ui.button("Supprimer", icon="delete", on_click=lambda: selected() and (reg.remove(selected()), fill())).props("flat")
+            ui.button(t(LANG, "use"), icon="check", on_click=use)
+            ui.button(t(LANG, "update"), icon="sync", on_click=lambda: selected() and act(
+                t(LANG, "act_update", name=selected()), lambda lg: reg.update_from_source(selected(), lg))).props("flat")
+            ui.button(t(LANG, "delete"), icon="delete", on_click=lambda: selected() and (reg.remove(selected()), fill())).props("flat")
             ui.space()
             srv = ui.label("").classes("text-sm")
-            ui.button("Mettre à jour llama-server", icon="system_update_alt",
-                      on_click=lambda: act("mise à jour llama-server", lambda lg: binary.update(lg))).props("flat")
-        ui.label("Les téléchargements et imports s'affichent dans le journal.").classes("text-xs opacity-70")
+            ui.button(t(LANG, "update_server"), icon="system_update_alt",
+                      on_click=lambda: act(t(LANG, "act_update_server"), lambda lg: binary.update(lg))).props("flat")
+        ui.label(t(LANG, "downloads_in_log")).classes("text-xs opacity-70")
         fill()
     dlg.open()
 
@@ -297,11 +306,11 @@ def open_model_manager() -> None:
 def add_path_from_input() -> None:
     raw = (W["path"].value or "").strip().strip('"')
     if not raw:
-        ui.notify("Indique un chemin de fichier ou de dossier.", type="warning")
+        ui.notify(t(LANG, "path_required"), type="warning")
         return
     p = Path(raw)
     if not p.exists():
-        ui.notify(f"Introuvable : {p}", type="negative")
+        ui.notify(t(LANG, "not_found", p=p), type="negative")
         return
     add_paths([p])
     W["path"].value = ""
@@ -321,7 +330,7 @@ async def on_upload(e) -> None:
     if out.suffix.lower() in IMAGE_EXTS:
         add_paths([out])
     else:
-        log(f"Ignoré (pas une image) : {name}")
+        log(t(LANG, "ignored_not_image", name=name))
 
 
 def on_paste(e) -> None:
@@ -329,12 +338,12 @@ def on_paste(e) -> None:
     args = e.args if isinstance(e.args, dict) else (e.args[0] if e.args else {})
     data_url = args.get("data", "")
     if not data_url.startswith("data:image") or Image is None:
-        log("Aucune image dans le presse-papiers.")
+        log(t(LANG, "no_clipboard_image"))
         return
     raw = base64.b64decode(data_url.split(",", 1)[1])
     img = Image.open(io.BytesIO(raw))
     out = save_pasted_image(img, settings.paste_path)
-    log(f"Image collée enregistrée : {out}")
+    log(t(LANG, "pasted_saved", out=out))
     add_paths([out])
 
 
@@ -360,7 +369,7 @@ def clear_jobs() -> None:
 def save_caption() -> None:
     idx = current_index()
     if idx is None:
-        ui.notify("Sélectionne une image dans la liste.", type="warning")
+        ui.notify(t(LANG, "select_image_first"), type="warning")
         return
     j = jobs[idx]
     text = (W["caption"].value or "").strip()
@@ -370,9 +379,9 @@ def save_caption() -> None:
     if j.status != "erreur":
         j.status = "ok"
     refresh_table()
-    W["capfile"].text = out.name + " (existe)"
-    log(f"💾 {out.name} enregistré.")
-    ui.notify("Caption enregistrée", type="positive")
+    W["capfile"].text = out.name + t(LANG, "exists_tag")
+    log(t(LANG, "saved_file", name=out.name))
+    ui.notify(t(LANG, "caption_saved"), type="positive")
 
 
 def start(indices: list[int] | None, force: bool = False) -> None:
@@ -381,10 +390,10 @@ def start(indices: list[int] | None, force: bool = False) -> None:
         return
     s = collect_settings()
     if not active_model(s) and s.backend in ("ollama", "openai"):
-        ui.notify("Sélectionne un modèle vision.", type="warning")
+        ui.notify(t(LANG, "select_vision_model"), type="warning")
         return
     if not jobs:
-        ui.notify("Ajoute au moins une image ou un dossier.", type="warning")
+        ui.notify(t(LANG, "add_at_least_one"), type="warning")
         return
     if indices is None:
         indices = list(range(len(jobs)))
@@ -395,16 +404,17 @@ def start(indices: list[int] | None, force: bool = False) -> None:
     W["btn_stop"].enable()
     W["progress"].value = 0
     W["progress_label"].text = "0%"
-    W["status"].text = "démarrage…"
-    log(f"Démarrage : {len(indices)} image(s) · {BACKEND_LABELS[s.backend]} · « {active_model(s) or 'défaut'} »"
-        f"{'' if Image else ' (Pillow absent : images envoyées brutes)'}.")
+    W["status"].text = t(LANG, "starting")
+    log(t(LANG, "start_log", n=len(indices), backend=BL[s.backend],
+            model=active_model(s) or t(LANG, "default_model"),
+            pillow="" if Image else t(LANG, "pillow_absent")))
     captioner.start(jobs, indices, s, force)
 
 
 def start_selected() -> None:
     sel = selected_indices()
     if not sel:
-        ui.notify("Sélectionne une ou plusieurs images.", type="warning")
+        ui.notify(t(LANG, "select_one_or_more"), type="warning")
         return
     start(sel)
 
@@ -412,7 +422,7 @@ def start_selected() -> None:
 def start_current() -> None:
     idx = current_index()
     if idx is None:
-        ui.notify("Sélectionne une image dans la liste.", type="warning")
+        ui.notify(t(LANG, "select_image_first"), type="warning")
         return
     start([idx], force=True)
 
@@ -420,7 +430,7 @@ def start_current() -> None:
 def stop() -> None:
     if captioner.is_running():
         captioner.stop()
-        log("Arrêt demandé, fin de l'image en cours…")
+        log(t(LANG, "stop_requested"))
 
 
 def poll_events() -> None:
@@ -436,22 +446,24 @@ def poll_events() -> None:
                     log(f"✖ {j.path.name} : {j.error}")
                 elif j.status == "ok" and idx == current_index():
                     W["caption"].value = j.caption
-                    W["capfile"].text = j.path.with_suffix(settings.extension).name + " (existe)"
+                    W["capfile"].text = j.path.with_suffix(settings.extension).name + t(LANG, "exists_tag")
             elif ev[0] == "phase":
                 if ev[2] == "chargement":
-                    log(f"Chargement du modèle « {active_model(settings) or 'défaut'} »…")
+                    log(t(LANG, "loading_model_log",
+                          model=active_model(settings) or t(LANG, "default_model")))
             elif ev[0] == "log":
                 log(ev[1])
             elif ev[0] == "done":
                 ok = sum(j.status == "ok" for j in jobs)
                 err = sum(j.status == "erreur" for j in jobs)
                 skip = sum(j.status == "ignoré" for j in jobs)
-                log(f"{'Arrêté' if captioner.stop_event.is_set() else 'Terminé'} : "
-                    f"{ok} ok, {skip} ignoré(s), {err} erreur(s).")
+                log(t(LANG, "done_summary",
+                      state=t(LANG, "done_stopped" if captioner.stop_event.is_set() else "done_finished"),
+                      ok=ok, skip=skip, err=err))
                 W["btn_all"].enable()
                 W["btn_sel"].enable()
                 W["btn_stop"].disable()
-                ui.notify("Captioning terminé", type="positive")
+                ui.notify(t(LANG, "captioning_done"), type="positive")
     except queue.Empty:
         pass
     snap = captioner.progress.snapshot()
@@ -488,110 +500,121 @@ document.addEventListener('paste', (ev) => {
 
 
 def build() -> None:
+    global LANG, BL
+    LANG = settings.language
+    BL = backend_labels(LANG)
     s = settings
     ui.page_title(APP_TITLE)
     ui.add_body_html(PASTE_JS)
     ui.on("captionz_paste", on_paste)
     W["dark"] = ui.dark_mode(value=s.dark)
 
+    def on_language_change() -> None:
+        settings.language = W["lang"].value
+        settings.save()
+        ui.navigate.reload()   # the whole page is rebuilt in the new language
+
     with ui.header().classes("items-center justify-between px-4 py-2"):
         ui.label("Captionz").classes("text-xl font-bold")
         with ui.row().classes("items-center gap-4"):
             W["conn"] = ui.label("…").classes("text-sm opacity-80")
-            ui.switch("Mode sombre").bind_value(W["dark"], "value")
+            W["lang"] = ui.select(language_options(LANG), value=LANG, label=t(LANG, "ui_language"),
+                                  on_change=lambda e: on_language_change()).classes("w-32")
+            ui.switch(t(LANG, "dark_mode")).bind_value(W["dark"], "value")
 
     with ui.row().classes("w-full no-wrap gap-4 p-4 items-start"):
         # ================= left column =================
         with ui.column().classes("w-3/5 gap-3"):
             with ui.card().classes("w-full"):
-                ui.label("Moteur").classes("text-lg font-semibold")
+                ui.label(t(LANG, "engine")).classes("text-lg font-semibold")
                 with ui.row().classes("w-full items-end gap-2"):
-                    W["backend"] = ui.select({b: BACKEND_LABELS[b] for b in BACKENDS}, value=s.backend,
-                                             label="Backend", on_change=lambda e: (on_backend_change(), refresh_models())).classes("w-52")
-                    W["url"] = ui.input("URL Ollama", value=s.ollama_url).classes("w-52")
-                    W["oa_url"] = ui.input("URL du serveur OpenAI", value=s.openai_url).classes("w-52")
-                    W["oa_key"] = ui.input("Clé API", value=s.openai_key, password=True,
+                    W["backend"] = ui.select({b: BL[b] for b in BACKENDS}, value=s.backend,
+                                             label=t(LANG, "backend"), on_change=lambda e: (on_backend_change(), refresh_models())).classes("w-52")
+                    W["url"] = ui.input(t(LANG, "url_ollama"), value=s.ollama_url).classes("w-52")
+                    W["oa_url"] = ui.input(t(LANG, "url_openai"), value=s.openai_url).classes("w-52")
+                    W["oa_key"] = ui.input(t(LANG, "api_key"), value=s.openai_key, password=True,
                                            password_toggle_button=True).classes("w-52")
                     m0 = active_model(s)
-                    W["model"] = ui.select([m0] if m0 else [], value=m0 or None, label="Modèle",
+                    W["model"] = ui.select([m0] if m0 else [], value=m0 or None, label=t(LANG, "model"),
                                            on_change=lambda e: on_model_change()).classes("flex-grow")
                     ui.button(icon="refresh", on_click=refresh_models).props("flat round")
-                    W["btn_models"] = ui.button("Modèles llama.cpp…", icon="folder", on_click=open_model_manager).props("flat")
+                    W["btn_models"] = ui.button(t(LANG, "lc_models_btn"), icon="folder", on_click=open_model_manager).props("flat")
                 W["url"].visible = s.backend == "ollama"
                 W["oa_url"].visible = W["oa_key"].visible = s.backend == "openai"
                 W["btn_models"].visible = s.backend == "llamacpp"
 
             with ui.card().classes("w-full"):
-                ui.label("Sources").classes("text-lg font-semibold")
+                ui.label(t(LANG, "sources")).classes("text-lg font-semibold")
                 with ui.row().classes("w-full items-end gap-2"):
-                    W["path"] = ui.input("Chemin d'un fichier ou d'un dossier (sur cette machine)") \
+                    W["path"] = ui.input(t(LANG, "path_hint")) \
                         .classes("flex-grow").on("keydown.enter", add_path_from_input)
-                    W["recursive"] = ui.checkbox("récursif", value=s.recursive)
-                    ui.button("Ajouter", icon="add", on_click=add_path_from_input)
+                    W["recursive"] = ui.checkbox(t(LANG, "recursive"), value=s.recursive)
+                    ui.button(t(LANG, "add"), icon="add", on_click=add_path_from_input)
                 with ui.row().classes("w-full items-center gap-2"):
-                    W["upload"] = ui.upload(label="Envoyer des images (copiées dans pasted/uploads)", multiple=True,
+                    W["upload"] = ui.upload(label=t(LANG, "upload"), multiple=True,
                                             auto_upload=True, on_upload=on_upload) \
                         .props('accept="image/*"').classes("flex-grow")
                 with ui.row().classes("w-full items-center gap-2"):
-                    ui.label("📋 Ctrl+V n'importe où dans la page pour coller une capture d'écran ou une image copiée.") \
+                    ui.label(t(LANG, "paste_hint")) \
                         .classes("text-sm opacity-70")
                     ui.space()
-                    ui.button("Retirer sélection", icon="remove", on_click=remove_selected).props("flat")
-                    ui.button("Vider", icon="delete", on_click=clear_jobs).props("flat")
+                    ui.button(t(LANG, "remove_selected"), icon="remove", on_click=remove_selected).props("flat")
+                    ui.button(t(LANG, "clear"), icon="delete", on_click=clear_jobs).props("flat")
                     W["count"] = ui.label("0 image").classes("text-sm")
 
             with ui.card().classes("w-full"):
-                ui.label("Prompt").classes("text-lg font-semibold")
+                ui.label(t(LANG, "prompt")).classes("text-lg font-semibold")
                 with ui.row().classes("w-full gap-2"):
-                    W["type"] = ui.select(list(CAPTION_TYPES), value=s.caption_type, label="Type de caption",
+                    W["type"] = ui.select(list(CAPTION_TYPES), value=s.caption_type, label=t(LANG, "caption_type"),
                                           on_change=update_prompt_preview).classes("flex-grow")
-                    W["length"] = ui.select(list(CAPTION_LENGTHS), value=s.caption_length, label="Longueur",
+                    W["length"] = ui.select(list(CAPTION_LENGTHS), value=s.caption_length, label=t(LANG, "length"),
                                             on_change=update_prompt_preview).classes("w-44")
-                with ui.expansion("Options supplémentaires", icon="tune").classes("w-full"):
+                with ui.expansion(t(LANG, "extra_options"), icon="tune").classes("w-full"):
                     W["opts"] = []
                     for opt in EXTRA_OPTIONS:
                         cb = ui.checkbox(opt, value=opt in s.options, on_change=update_prompt_preview).classes("text-sm")
                         W["opts"].append((opt, cb))
                 with ui.row().classes("w-full items-end gap-2"):
-                    W["name"] = ui.input("Nom du personnage ({name})", value=s.name,
+                    W["name"] = ui.input(t(LANG, "char_name"), value=s.name,
                                          on_change=update_prompt_preview).classes("w-72")
-                    ui.label("vide = « the main character »").classes("text-sm opacity-70")
-                W["custom"] = ui.textarea("Prompt personnalisé (remplace type / longueur / options si rempli)",
+                    ui.label(t(LANG, "name_empty_hint")).classes("text-sm opacity-70")
+                W["custom"] = ui.textarea(t(LANG, "custom_prompt"),
                                           value=s.custom_prompt, on_change=update_prompt_preview).classes("w-full").props("rows=2")
-                W["preview"] = ui.textarea("Prompt final envoyé au modèle").classes("w-full").props("readonly rows=3 outlined")
+                W["preview"] = ui.textarea(t(LANG, "final_prompt")).classes("w-full").props("readonly rows=3 outlined")
 
             with ui.card().classes("w-full"):
-                ui.label("Sortie").classes("text-lg font-semibold")
+                ui.label(t(LANG, "output")).classes("text-lg font-semibold")
                 with ui.row().classes("w-full items-end gap-2"):
-                    W["prefix"] = ui.input("Préfixe (trigger)", value=s.prefix).classes("w-48")
-                    W["suffix"] = ui.input("Suffixe", value=s.suffix).classes("w-48")
-                    W["ext"] = ui.input("Extension", value=s.extension).classes("w-24")
-                    W["single"] = ui.checkbox("Une seule ligne", value=s.single_line)
+                    W["prefix"] = ui.input(t(LANG, "prefix"), value=s.prefix).classes("w-48")
+                    W["suffix"] = ui.input(t(LANG, "suffix"), value=s.suffix).classes("w-48")
+                    W["ext"] = ui.input(t(LANG, "extension"), value=s.extension).classes("w-24")
+                    W["single"] = ui.checkbox(t(LANG, "single_line"), value=s.single_line)
                 with ui.row().classes("w-full items-center gap-2"):
-                    ui.label("Captions existantes :")
-                    W["existing"] = ui.radio({"skip": "ignorer", "overwrite": "écraser", "append": "ajouter à la suite"},
+                    ui.label(t(LANG, "existing_captions"))
+                    W["existing"] = ui.radio({"skip": t(LANG, "existing_skip"), "overwrite": t(LANG, "existing_overwrite"),
+                                              "append": t(LANG, "existing_append")},
                                              value=s.existing).props("inline")
 
             with ui.card().classes("w-full"):
-                ui.label("Modèle").classes("text-lg font-semibold")
+                ui.label(t(LANG, "model_section")).classes("text-lg font-semibold")
                 with ui.row().classes("w-full items-end gap-2"):
-                    W["temp"] = ui.number("Température", value=s.temperature, min=0, max=1.5, step=0.1).classes("w-32")
-                    W["keep"] = ui.input("keep_alive (0 = décharger)", value=str(s.keep_alive)).classes("w-44")
-                    W["maxside"] = ui.number("Côté max px (0 = brut)", value=s.max_side, min=0, max=4096, step=128).classes("w-44")
-                    W["cpu"] = ui.checkbox("Forcer CPU", value=s.cpu_only)
-                    W["maxtok"] = ui.number("Tokens max (0 = illimité)", value=s.max_tokens, min=0, max=8192, step=256) \
-                        .classes("w-44").tooltip("Borne la génération : un modèle qui divague est coupé au lieu de bloquer")
-                    W["nothink"] = ui.checkbox("Désactiver le thinking", value=s.no_think) \
-                        .tooltip("Modèles thinking (Qwen3, DeepSeek-R1…) : envoie think=false, le raisonnement ne fait que brûler des tokens")
+                    W["temp"] = ui.number(t(LANG, "temperature"), value=s.temperature, min=0, max=1.5, step=0.1).classes("w-32")
+                    W["keep"] = ui.input(t(LANG, "keep_alive"), value=str(s.keep_alive)).classes("w-44")
+                    W["maxside"] = ui.number(t(LANG, "max_side"), value=s.max_side, min=0, max=4096, step=128).classes("w-44")
+                    W["cpu"] = ui.checkbox(t(LANG, "force_cpu"), value=s.cpu_only)
+                    W["maxtok"] = ui.number(t(LANG, "max_tokens"), value=s.max_tokens, min=0, max=8192, step=256) \
+                        .classes("w-44").tooltip(t(LANG, "maxtok_tooltip"))
+                    W["nothink"] = ui.checkbox(t(LANG, "no_think"), value=s.no_think) \
+                        .tooltip(t(LANG, "nothink_tooltip"))
                     if Image is None:
                         W["maxside"].disable()
-                        ui.label("(pip install pillow)").classes("text-sm opacity-70")
+                        ui.label(t(LANG, "pillow_missing")).classes("text-sm opacity-70")
 
             with ui.card().classes("w-full"):
                 with ui.row().classes("w-full items-center gap-2"):
-                    W["btn_all"] = ui.button("Captionner tout", icon="play_arrow", on_click=lambda: start(None))
-                    W["btn_sel"] = ui.button("Captionner la sélection", icon="playlist_play", on_click=start_selected)
-                    W["btn_stop"] = ui.button("Arrêter", icon="stop", color="negative", on_click=stop)
+                    W["btn_all"] = ui.button(t(LANG, "caption_all"), icon="play_arrow", on_click=lambda: start(None))
+                    W["btn_sel"] = ui.button(t(LANG, "caption_selected"), icon="playlist_play", on_click=start_selected)
+                    W["btn_stop"] = ui.button(t(LANG, "stop"), icon="stop", color="negative", on_click=stop)
                     W["btn_stop"].disable()
                     W["progress"] = ui.linear_progress(value=0, show_value=False).classes("flex-grow")
                     W["progress_label"] = ui.label("")
@@ -601,33 +624,33 @@ def build() -> None:
         # ================= right column =================
         with ui.column().classes("w-2/5 gap-3"):
             with ui.card().classes("w-full"):
-                ui.label("Images").classes("text-lg font-semibold")
+                ui.label(t(LANG, "images")).classes("text-lg font-semibold")
                 columns = [
-                    {"name": "name", "label": "Fichier", "field": "name", "align": "left", "sortable": True},
-                    {"name": "status", "label": "Statut", "field": "status", "align": "center"},
-                    {"name": "time", "label": "Durée", "field": "time", "align": "center"},
+                    {"name": "name", "label": t(LANG, "col_file"), "field": "name", "align": "left", "sortable": True},
+                    {"name": "status", "label": t(LANG, "col_status"), "field": "status", "align": "center"},
+                    {"name": "time", "label": t(LANG, "col_time"), "field": "time", "align": "center"},
                 ]
                 W["table"] = ui.table(columns=columns, rows=[], row_key="id", selection="multiple",
                                       pagination=0, on_select=lambda e: show_selected()).classes("w-full").props("dense")
                 W["table"].add_slot("body-cell-status", """
                     <q-td :props="props">
-                      <span :class="{'text-green-7': props.value==='ok', 'text-red-7': props.value==='erreur',
-                                     'text-amber-8': props.value==='ignoré', 'text-blue-7': props.value==='en cours'}">
+                      <span :class="{'text-green-7': props.row.status_key==='ok', 'text-red-7': props.row.status_key==='erreur',
+                                     'text-amber-8': props.row.status_key==='ignoré', 'text-blue-7': props.row.status_key==='en cours'}">
                         {{ props.value }}
                       </span>
                     </q-td>""")
                 W["table"].style("max-height: 320px")
 
             with ui.card().classes("w-full"):
-                ui.label("Aperçu").classes("text-lg font-semibold")
+                ui.label(t(LANG, "preview")).classes("text-lg font-semibold")
                 W["image"] = ui.image("").classes("w-full").style("max-height: 420px; object-fit: contain")
 
             with ui.card().classes("w-full"):
-                ui.label("Caption (éditable)").classes("text-lg font-semibold")
+                ui.label(t(LANG, "caption_editable")).classes("text-lg font-semibold")
                 W["caption"] = ui.textarea("").classes("w-full").props("rows=7 outlined")
                 with ui.row().classes("w-full items-center gap-2"):
-                    ui.button("Captionner cette image", icon="play_arrow", on_click=start_current)
-                    ui.button("Enregistrer la caption", icon="save", on_click=save_caption)
+                    ui.button(t(LANG, "caption_this"), icon="play_arrow", on_click=start_current)
+                    ui.button(t(LANG, "save_caption"), icon="save", on_click=save_caption)
                     W["capfile"] = ui.label("").classes("text-sm opacity-70")
 
     update_prompt_preview()

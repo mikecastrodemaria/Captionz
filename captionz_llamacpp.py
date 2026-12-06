@@ -44,11 +44,20 @@ import zipfile
 from pathlib import Path
 
 from captionz_core import APP_DIR, Backend, OllamaClient
+from i18n import t
 
 try:
     from PIL import Image
 except ImportError:  # pragma: no cover
     Image = None
+
+_LANG = "fr"          # display language of the download / import / server messages
+
+
+def set_language(lang: str) -> None:
+    """Language of the messages this module logs (settings.language)."""
+    global _LANG
+    _LANG = lang if lang in ("fr", "en") else "fr"
 
 DEFAULT_DIR = APP_DIR / "llamacpp"
 GITHUB_RELEASES = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=5"
@@ -103,10 +112,12 @@ def download(url: str, dest: Path, progress=None, label: str = "") -> Path:
             done += len(chunk)
             if time.time() - last > 1.5:
                 pct = f" {done * 100 // total}%" if total else ""
-                _log(progress, f"↓ {label or dest.name}: {done >> 20} / {total >> 20} Mo{pct}")
+                _log(progress, t(_LANG, "lc_dl_progress", label=label or dest.name, done=done >> 20,
+                                 total=total >> 20, unit=t(_LANG, "lc_unit")) + pct)
                 last = time.time()
     part.replace(dest)
-    _log(progress, f"✔ {label or dest.name} ({dest.stat().st_size >> 20} Mo)")
+    _log(progress, t(_LANG, "lc_dl_done", label=label or dest.name,
+                     size=dest.stat().st_size >> 20, unit=t(_LANG, "lc_unit")))
     return dest
 
 
@@ -237,7 +248,7 @@ class ServerBinary:
             server.chmod(0o755)
         self.current_file.write_text(json.dumps({"tag": tag, "build": build, "server": str(server)}, indent=2), "utf-8")
         shutil.rmtree(tmp, ignore_errors=True)
-        _log(progress, f"✔ llama-server prêt : {server}")
+        _log(progress, t(_LANG, "lc_server_ready", server=server))
         return server
 
     def update(self, progress=None) -> str:
@@ -245,7 +256,7 @@ class ServerBinary:
         cur = self.current()
         rel = latest_release()
         if cur and cur.get("tag") == rel["tag_name"] and cur.get("build") == pick_build(self.build_override):
-            _log(progress, f"llama-server déjà à jour ({cur['tag']})")
+            _log(progress, t(_LANG, "lc_server_uptodate", tag=cur["tag"]))
             return cur["tag"]
         old = cur and Path(cur["server"]).parent
         self.install(progress, rel["tag_name"])
@@ -302,7 +313,7 @@ class ModelRegistry:
 
     def ensure_default(self, progress=None) -> str:
         if not self.has(DEFAULT_MODEL["name"]):
-            _log(progress, f"Téléchargement du modèle par défaut {DEFAULT_MODEL['name']} (≈ 2,9 Go)…")
+            _log(progress, t(_LANG, "lc_default_download", name=DEFAULT_MODEL["name"]))
             self.add_known(DEFAULT_MODEL["name"], progress)
         return DEFAULT_MODEL["name"]
 
@@ -310,7 +321,7 @@ class ModelRegistry:
         """Re-download a Hugging Face model when the remote file size changed."""
         info = self.info(name)
         if info.get("source") != "huggingface":
-            _log(progress, f"{name} : pas une source Hugging Face, rien à mettre à jour")
+            _log(progress, t(_LANG, "lc_not_hf", name=name))
             return False
         changed = False
         for key, local in (("model_file", "model.gguf"), ("mmproj_file", "mmproj.gguf")):
@@ -320,15 +331,16 @@ class ModelRegistry:
                 with urllib.request.urlopen(req, timeout=30) as r:
                     remote = int(r.headers.get("Content-Length") or 0)
             except Exception as e:  # noqa: BLE001
-                _log(progress, f"{info[key]} : HEAD impossible ({e})")
+                _log(progress, t(_LANG, "lc_head_failed", key=info[key], e=e))
                 continue
             lp = self.models_dir / name / local
             if remote and lp.exists() and lp.stat().st_size != remote:
-                _log(progress, f"{info[key]} a changé sur le Hub, nouveau téléchargement")
+                _log(progress, t(_LANG, "lc_changed", key=info[key]))
                 lp.unlink()
                 download(url, lp, progress, info[key])
                 changed = True
-        _log(progress, f"{name} : {'mis à jour' if changed else 'déjà à jour'}")
+        _log(progress, t(_LANG, "lc_updated", name=name,
+                         state=t(_LANG, "lc_now_updated" if changed else "lc_uptodate")))
         return changed
 
     # ---- Ollama import ----------------------------------------------------- #
@@ -346,7 +358,7 @@ class ModelRegistry:
         root = cls.ollama_models_dir() / "manifests"
         candidates = list(root.glob(f"*/{ns}/{short}/{tag}"))
         if not candidates:
-            raise FileNotFoundError(f"modèle Ollama introuvable : {ollama_name} (dans {root})")
+            raise FileNotFoundError(t(_LANG, "lc_ollama_missing", name=ollama_name, root=root))
         return candidates[0], json.loads(candidates[0].read_text("utf-8"))
 
     @classmethod
@@ -372,9 +384,9 @@ class ModelRegistry:
         model = layers.get("application/vnd.ollama.image.model")
         proj = layers.get("application/vnd.ollama.image.projector")
         if not model:
-            raise RuntimeError(f"{ollama_name} : pas de couche modèle dans le manifeste")
+            raise RuntimeError(t(_LANG, "lc_no_layer", name=ollama_name))
         if not proj:
-            raise RuntimeError(f"{ollama_name} : pas de projecteur vision (modèle texte seul ?)")
+            raise RuntimeError(t(_LANG, "lc_no_mmproj", name=ollama_name))
         blobs = self.ollama_models_dir() / "blobs"
         name = name or re.sub(r"[^A-Za-z0-9._-]+", "_", ollama_name.split("/")[-1])
         d = self.models_dir / name
@@ -385,19 +397,20 @@ class ModelRegistry:
             if dst.exists():
                 continue
             if not src.exists():
-                raise FileNotFoundError(f"blob manquant : {src}")
+                raise FileNotFoundError(t(_LANG, "lc_missing_blob", src=src))
             # hard link (same drive) > symlink (other drive, needs Windows dev mode or admin) > copy
             linked = False
-            for kind, fn in (("lien", os.link), ("lien symbolique", os.symlink)):
+            for kind, fn in (("lc_link_hard", os.link), ("lc_link_sym", os.symlink)):
                 try:
                     fn(src, dst)
-                    _log(progress, f"{kind} {target} ← {src.name[:19]}… ({layer['size'] >> 20} Mo, sans copie)")
+                    _log(progress, t(_LANG, kind, target=target, src=src.name[:19],
+                                      size=layer["size"] >> 20))
                     linked = True
                     break
                 except OSError:
                     continue
             if not linked:
-                _log(progress, f"copie {target} ({layer['size'] >> 20} Mo)…")
+                _log(progress, t(_LANG, "lc_copy", target=target, size=layer["size"] >> 20))
                 shutil.copy2(src, dst)
         # Ollama also stores a system prompt and sampling params: keep them so the
         # model behaves like it does under Ollama.
@@ -420,7 +433,7 @@ class ModelRegistry:
             except Exception:
                 pass
         (d / "model.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), "utf-8")
-        _log(progress, f"✔ {ollama_name} importé sous le nom {name}")
+        _log(progress, t(_LANG, "lc_imported", name=ollama_name, as_name=name))
         return name
 
 
@@ -468,22 +481,22 @@ class LlamaServer:
         self.proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, cwd=self.server_bin.parent,
                                      creationflags=flags)
         self.model = model_name
-        _log(progress, f"llama-server : chargement de {model_name} sur le port {self.port}…")
+        _log(progress, t(_LANG, "lc_server_loading", name=model_name, port=self.port))
         t0 = time.time()
         while time.time() - t0 < timeout:
             if self.proc.poll() is not None:
                 tail = self.log_file.read_bytes()[-1500:].decode("utf-8", "replace")
-                raise RuntimeError(f"llama-server s'est arrêté (code {self.proc.returncode}) :\n{tail}")
+                raise RuntimeError(t(_LANG, "lc_server_died", code=self.proc.returncode, tail=tail))
             try:
                 with urllib.request.urlopen(self.url + "/health", timeout=2) as r:
                     if r.status == 200:
-                        _log(progress, f"✔ {model_name} chargé en {time.time() - t0:.0f} s")
+                        _log(progress, t(_LANG, "lc_model_loaded", name=model_name, secs=f"{time.time() - t0:.0f}"))
                         return
             except Exception:
                 pass
             time.sleep(0.5)
         self.stop()
-        raise TimeoutError(f"llama-server n'a pas répondu en {timeout} s (voir {self.log_file})")
+        raise TimeoutError(t(_LANG, "lc_no_answer", timeout=timeout, file=self.log_file))
 
     def stop(self) -> None:
         if self.proc and self.proc.poll() is None:
@@ -520,7 +533,7 @@ class LlamaServer:
         choice = (data.get("choices") or [{}])[0]
         text = OllamaClient.strip_thinking((choice.get("message") or {}).get("content") or "")
         if choice.get("finish_reason") == "length" and not text:
-            raise RuntimeError(f"limite de {max_tokens} tokens atteinte sans caption ; augmente « tokens max »")
+            raise RuntimeError(t(_LANG, "err_max_tokens_openai", n=max_tokens))
         return text
 
 
@@ -533,7 +546,8 @@ class LlamaCppBackend(Backend):
     _lock = threading.Lock()
 
     def __init__(self, base_dir: Path | str | None = None, model: str = "", build_override: str = "",
-                 max_tokens: int = 1024, ctx: int = 8192, no_think: bool = True):
+                 max_tokens: int = 1024, ctx: int = 8192, no_think: bool = True, lang: str = "fr"):
+        set_language(lang)
         self.base_dir = Path(base_dir) if base_dir else DEFAULT_DIR
         self.registry = ModelRegistry(self.base_dir)
         self.binary = ServerBinary(self.base_dir, build_override)
@@ -558,10 +572,10 @@ class LlamaCppBackend(Backend):
             server_bin = self.binary.ensure(self.on_progress)
             if not self.registry.has(name):
                 if name in KNOWN_MODELS:
-                    _log(self.on_progress, f"Téléchargement de {name}…")
+                    _log(self.on_progress, t(_LANG, "lc_downloading", name=name))
                     self.registry.add_known(name, self.on_progress)
                 else:
-                    raise FileNotFoundError(f"modèle llama.cpp inconnu : {name} (voir captionz_models.py)")
+                    raise FileNotFoundError(t(_LANG, "lc_unknown_model", name=name))
             if LlamaCppBackend._server is None or LlamaCppBackend._server.server_bin != server_bin:
                 if LlamaCppBackend._server:
                     LlamaCppBackend._server.stop()

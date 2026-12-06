@@ -20,9 +20,18 @@ The Ollama layer reuses proven patterns from crispz-studio (`cz_ollama.py`): vis
 - **Live status line**: model loading phase (detected through `/api/ps`), current image, elapsed time, overall percentage and estimated remaining time
 - Model blocklist through `settings.json` (`vision_blocklist`)
 - **Dark mode**, background processing, progress bar, log, clean stop
+- **French / English UI** (language picker, `--lang`, or `language` in settings.json — see `i18n.py`)
 - Settings are remembered in `settings.json`
 
-Captions are written next to each image: `image.jpg` → `image.txt`. The UI language is French.
+Captions are written next to each image: `image.jpg` → `image.txt`.
+
+The UI language is **French by default**, and **English** is available everywhere
+(web UI, desktop UI, Gradio): the `Langue / Language` picker in the header, the
+`--lang fr|en` flag of `app.py`, the `CAPTIONZ_LANG` environment variable
+(used by the Gradio UI on Hugging Face Spaces, where settings.json is not kept),
+or `"language": "en"` in `settings.json` (`--lang` and the environment variable
+win over settings.json). All strings live in `i18n.py`; the web UI switches
+instantly, the desktop and Gradio UIs apply it on the next start.
 
 ## Requirements
 

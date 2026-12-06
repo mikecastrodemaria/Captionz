@@ -25,6 +25,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from i18n import t
+
 try:
     from PIL import Image  # optional: preview + downscaling before upload
 except ImportError:  # pragma: no cover
@@ -230,7 +232,7 @@ class OllamaClient:
 
     def caption(self, model: str, prompt: str, image_path: Path, temperature: float = 0.2,
                 keep_alive: str | int = "10m", max_side: int = 1024, cpu_only: bool = False,
-                max_tokens: int = 1024, no_think: bool = True) -> str:
+                max_tokens: int = 1024, no_think: bool = True, lang: str = "fr") -> str:
         """One caption. Generation is capped by `max_tokens` (num_predict) so a
         model that rambles cannot run away. With `no_think` (default) thinking is
         disabled on models that declare the capability: the reasoning would only
@@ -250,8 +252,7 @@ class OllamaClient:
         resp = self._request("POST", "/api/chat", payload)
         text = self.strip_thinking((resp.get("message") or {}).get("content", ""))
         if resp.get("done_reason") == "length" and not text:
-            raise RuntimeError(f"limite de {max_tokens} tokens atteinte sans caption (le modèle divague) ; "
-                               f"augmente « tokens max » ou change de modèle")
+            raise RuntimeError(t(lang, "err_max_tokens_ollama", n=max_tokens))
         return text
 
 
@@ -298,6 +299,7 @@ class Settings:
     max_side: int = 1024
     cpu_only: bool = False
     dark: bool = False
+    language: str = "fr"             # UI language: fr (default) | en (see i18n.py)
     paste_dir: str = ""              # folder for pasted images (empty = ./pasted)
     vision_blocklist: list = field(default_factory=list)
 
@@ -388,13 +390,14 @@ class OllamaBackend(Backend):
 
     def __init__(self, url: str = DEFAULT_OLLAMA_URL, keep_alive: str | int = "10m",
                  cpu_only: bool = False, blocklist: list[str] | None = None, max_tokens: int = 1024,
-                 no_think: bool = True):
+                 no_think: bool = True, lang: str = "fr"):
         self.client = OllamaClient(url)
         self.keep_alive = keep_alive
         self.cpu_only = cpu_only
         self.blocklist = blocklist or []
         self.max_tokens = max_tokens
         self.no_think = no_think
+        self.lang = lang
 
     def list_models(self) -> list[str]:
         return OllamaClient(self.client.base_url, timeout=15).list_vision_models(self.blocklist)
@@ -408,7 +411,7 @@ class OllamaBackend(Backend):
     def caption(self, model, prompt, image_path, *, temperature=0.2, max_side=1024) -> str:
         return self.client.caption(model, prompt, image_path, temperature=temperature,
                                    keep_alive=self.keep_alive, max_side=max_side, cpu_only=self.cpu_only,
-                                   max_tokens=self.max_tokens, no_think=self.no_think)
+                                   max_tokens=self.max_tokens, no_think=self.no_think, lang=self.lang)
 
 
 class OpenAIBackend(Backend):
@@ -420,12 +423,13 @@ class OpenAIBackend(Backend):
     name = "openai"
 
     def __init__(self, url: str = DEFAULT_OPENAI_URL, api_key: str = "", max_tokens: int = 1024,
-                 timeout: int = 600):
+                 timeout: int = 600, lang: str = "fr"):
         u = (url or DEFAULT_OPENAI_URL).strip().rstrip("/")
         self.base_url = u[:-3].rstrip("/") if u.lower().endswith("/v1") else u   # with or without /v1
         self.api_key = (api_key or "").strip()
         self.max_tokens = max_tokens
         self.timeout = timeout
+        self.lang = lang
 
     def _request(self, method: str, path: str, payload: dict | None = None, timeout: int | None = None) -> dict:
         headers = {"Content-Type": "application/json"}
@@ -438,7 +442,7 @@ class OpenAIBackend(Backend):
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             if e.code in (401, 403):
-                raise RuntimeError(f"clé API refusée par {self.base_url} (HTTP {e.code})") from e
+                raise RuntimeError(t(self.lang, "err_api_key", url=self.base_url, code=e.code)) from e
             raise
 
     def list_models(self) -> list[str]:
@@ -462,7 +466,7 @@ class OpenAIBackend(Backend):
             content = " ".join(p.get("text", "") for p in content if isinstance(p, dict))
         text = OllamaClient.strip_thinking(content)
         if choice.get("finish_reason") == "length" and not text:
-            raise RuntimeError(f"limite de {self.max_tokens} tokens atteinte sans caption ; augmente « tokens max »")
+            raise RuntimeError(t(self.lang, "err_max_tokens_openai", n=self.max_tokens))
         return text
 
 
@@ -482,10 +486,11 @@ def make_backend(s: "Settings") -> Backend:
     if s.backend == "llamacpp":
         from captionz_llamacpp import LlamaCppBackend
         return LlamaCppBackend(s.llamacpp_dir or None, s.llamacpp_model, s.llamacpp_build, s.max_tokens or 1024,
-                               no_think=s.no_think)
+                               no_think=s.no_think, lang=s.language)
     if s.backend == "openai":
-        return OpenAIBackend(s.openai_url, s.openai_key, s.max_tokens)
-    return OllamaBackend(s.ollama_url, s.keep_alive, s.cpu_only, s.vision_blocklist, s.max_tokens, s.no_think)
+        return OpenAIBackend(s.openai_url, s.openai_key, s.max_tokens, lang=s.language)
+    return OllamaBackend(s.ollama_url, s.keep_alive, s.cpu_only, s.vision_blocklist, s.max_tokens, s.no_think,
+                         lang=s.language)
 
 
 def active_model(s: "Settings") -> str:
@@ -503,7 +508,7 @@ def caption_job(job: Job, s: "Settings", backend: Backend, force: bool = False) 
     Updates and returns the job (status: ok | ignoré | erreur)."""
     out = job.path.with_suffix(s.extension)
     if out.exists() and s.existing == "skip" and not force:
-        job.status, job.error = "ignoré", "caption déjà présente"
+        job.status, job.error = "ignoré", t(s.language, "skip_reason")
         return job
     job.status = "en cours"
     job.started = t0 = time.time()
@@ -513,7 +518,7 @@ def caption_job(job: Job, s: "Settings", backend: Backend, force: bool = False) 
             text = " ".join(text.split())
         text = f"{s.prefix}{text}{s.suffix}".strip()
         if not text:
-            raise RuntimeError("réponse vide du modèle")
+            raise RuntimeError(t(s.language, "err_empty_response"))
         if out.exists() and s.existing == "append" and not force:
             old = out.read_text("utf-8").rstrip("\n")
             text = (old + "\n" + text) if old else text
@@ -538,7 +543,8 @@ class BatchProgress:
     overall percentage (done images + estimated fraction of the current one),
     estimated remaining time. Read `snapshot()` from any thread."""
 
-    def __init__(self) -> None:
+    def __init__(self, lang: str = "fr") -> None:
+        self.lang = lang
         self.reset(0)
 
     def reset(self, total: int, model: str = "") -> None:
@@ -563,19 +569,19 @@ class BatchProgress:
         fraction = min((self.done + sub) / self.total, 1.0)
         if self.finished:
             total_s = now - self.batch_started
-            label = "Arrêté" if self.stopped else "Terminé"
-            text = f"{label} · {self.done}/{self.total} · {_fmt_secs(total_s)} au total"
+            label = t(self.lang, "done_stopped" if self.stopped else "done_finished")
+            text = f"{label} · {self.done}/{self.total} · {_fmt_secs(total_s)} {t(self.lang, 'snapshot_total')}"
             if self.load_seconds:
-                text += f" (dont chargement {_fmt_secs(self.load_seconds)})"
+                text += " " + t(self.lang, "snapshot_load", t=_fmt_secs(self.load_seconds))
             return {"text": text, "fraction": fraction if self.stopped else 1.0, "elapsed": total_s}
         parts = [f"{self.done}/{self.total} · {fraction * 100:.0f}%"]
         if self.phase == "chargement":
-            parts.append(f"chargement du modèle {self.model} · {_fmt_secs(elapsed)}")
+            parts.append(t(self.lang, "snapshot_loading_model", model=self.model, t=_fmt_secs(elapsed)))
         elif self.phase:
-            parts.append(f"{self.phase} · {self.current} · {_fmt_secs(elapsed)}")
+            parts.append(f"{t(self.lang, 'phase_generation')} · {self.current} · {_fmt_secs(elapsed)}")
         if avg and self.phase == "génération":
             remaining = max(avg * (self.total - self.done) - elapsed, 0.0)
-            parts.append(f"reste ~{_fmt_secs(remaining)}")
+            parts.append(t(self.lang, "snapshot_remaining", t=_fmt_secs(remaining)))
         return {"text": " · ".join(parts), "fraction": fraction, "elapsed": elapsed}
 
 
@@ -652,6 +658,7 @@ class Captioner:
     def start(self, jobs: list[Job], indices: list[int], s: "Settings", force: bool = False) -> None:
         if self.is_running():
             return
+        self.progress.lang = s.language
         self.stop_event.clear()
         self.worker = threading.Thread(target=self._run, args=(jobs, indices, s, force), daemon=True)
         self.worker.start()
