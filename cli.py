@@ -51,6 +51,8 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--cpu", action="store_true", default=None, help="Ollama: force CPU (num_gpu=0)")
     b.add_argument("--temperature", type=float)
     b.add_argument("--max-tokens", type=int, help="cap generation (num_predict), default 1024, 0 = no cap")
+    b.add_argument("--all-models", action="store_true", default=None,
+                   help="Ollama: list/accept every chat model, not only those declared vision-capable")
     b.add_argument("--think", action="store_true", default=None,
                    help="allow thinking on models that support it (default: disabled, think=false)")
     b.add_argument("--no-think", dest="think", action="store_false", help="disable thinking (default)")
@@ -115,6 +117,8 @@ def settings_from_args(a: argparse.Namespace) -> Settings:
         s.max_tokens = a.max_tokens
     if a.think is not None:
         s.no_think = not a.think
+    if a.all_models is not None:
+        s.show_all_models = a.all_models
     if a.max_side is not None:
         s.max_side = a.max_side
     if a.type:

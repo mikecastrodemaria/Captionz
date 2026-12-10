@@ -57,6 +57,7 @@ def log(msg: str) -> None:
 def collect_settings() -> Settings:
     s = Settings(
         backend=W["backend"].value,
+        show_all_models=bool(W["show_all"].value),
         ollama_url=(W["url"].value or "").strip() or DEFAULT_OLLAMA_URL,
         model=MODELS_BY_BACKEND.get("ollama", ""),
         openai_url=(W["oa_url"].value or "").strip() or DEFAULT_OPENAI_URL,
@@ -178,7 +179,7 @@ def add_paths(paths: list[Path]) -> None:
 # --------------------------------------------------------------------------- #
 def on_backend_change() -> None:
     b = W["backend"].value
-    W["url"].visible = b == "ollama"
+    W["url"].visible = W["show_all"].visible = b == "ollama"
     W["oa_url"].visible = W["oa_key"].visible = b == "openai"
     W["btn_models"].visible = b == "llamacpp"
     W["model"].options = [MODELS_BY_BACKEND.get(b)] if MODELS_BY_BACKEND.get(b) else []
@@ -197,7 +198,8 @@ async def refresh_models() -> None:
     W["conn"].text = "…"
     try:
         if b == "ollama":
-            models = await run.io_bound(OllamaClient(url, timeout=15).list_vision_models, settings.vision_blocklist)
+            models = await run.io_bound(OllamaClient(url, timeout=15).list_caption_models,
+                                        settings.vision_blocklist, bool(W["show_all"].value))
         elif b == "llamacpp":
             models = lc_registry().list() or [LC_DEFAULT["name"]]
         elif b == "openai":
@@ -517,7 +519,10 @@ def build() -> None:
                                            on_change=lambda e: on_model_change()).classes("flex-grow")
                     ui.button(icon="refresh", on_click=refresh_models).props("flat round")
                     W["btn_models"] = ui.button("Modèles llama.cpp…", icon="folder", on_click=open_model_manager).props("flat")
-                W["url"].visible = s.backend == "ollama"
+                W["show_all"] = ui.checkbox("Afficher tous les modèles Ollama (même sans vision déclarée)",
+                                            value=s.show_all_models, on_change=lambda e: refresh_models()) \
+                    .classes("text-sm").tooltip("Par défaut, seuls les modèles qu'Ollama déclare capables de vision sont listés")
+                W["url"].visible = W["show_all"].visible = s.backend == "ollama"
                 W["oa_url"].visible = W["oa_key"].visible = s.backend == "openai"
                 W["btn_models"].visible = s.backend == "llamacpp"
 
