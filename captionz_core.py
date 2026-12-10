@@ -132,7 +132,6 @@ def order_ollama_models(vision: list[str], others: list[str]) -> list[str]:
     vision names first); `others` = every other chat model, unsorted.
     The first item of the returned list becomes the default selection.
     """
-    # TODO(human): choose how the non-vision models are presented.
     return vision + sorted(others, key=str.lower)
 
 
