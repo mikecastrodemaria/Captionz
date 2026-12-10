@@ -138,8 +138,13 @@ class App(tk.Tk):
         self.ent_url.grid(row=0, column=2, sticky="w", **pad)
         ttk.Label(top, text="Modèle :").grid(row=0, column=3, sticky="w", **pad)
         self.var_model = tk.StringVar(value=active_model(s))
-        self.cmb_model = ttk.Combobox(top, textvariable=self.var_model, state="readonly", width=40)
+        self.cmb_model = ttk.Combobox(top, textvariable=self.var_model, state="readonly", width=40, height=25)
         self.cmb_model.grid(row=0, column=4, sticky="we", **pad)
+        self.var_show_all = tk.BooleanVar(value=s.show_all_models)
+        self.chk_show_all = ttk.Checkbutton(
+            top, text="Afficher tous les modèles Ollama (même sans vision déclarée)",
+            variable=self.var_show_all, command=self.refresh_models)
+        self.chk_show_all.grid(row=2, column=3, columnspan=4, sticky="w", **pad)
         ttk.Button(top, text="↻", width=3, command=self.refresh_models).grid(row=0, column=5, **pad)
         self.btn_models = ttk.Button(top, text="Modèles llama.cpp…", command=self.open_model_manager)
         self.btn_models.grid(row=0, column=6, **pad)
@@ -400,6 +405,7 @@ class App(tk.Tk):
     def _collect_settings(self) -> Settings:
         return Settings(
             backend=self.backend,
+            show_all_models=self.var_show_all.get(),
             ollama_url=self.var_url.get().strip() or DEFAULT_OLLAMA_URL,
             model=self._models_by_backend.get("ollama", ""),
             openai_url=self.var_oa_url.get().strip() or DEFAULT_OPENAI_URL,
@@ -534,12 +540,14 @@ class App(tk.Tk):
         b = self.backend
         url = self.var_url.get().strip() or DEFAULT_OLLAMA_URL
         oa_url, oa_key = self.var_oa_url.get().strip(), self.var_oa_key.get().strip()
+        show_all = self.var_show_all.get()
+        self.chk_show_all.configure(state="normal" if b == "ollama" else "disabled")
         self.lbl_conn.configure(text="…")
 
         def work():
             try:
                 if b == "ollama":
-                    models = OllamaClient(url, timeout=15).list_vision_models(self.settings.vision_blocklist)
+                    models = OllamaClient(url, timeout=15).list_caption_models(self.settings.vision_blocklist, show_all)
                 elif b == "llamacpp":
                     models = self._lc_registry().list() or [LC_DEFAULT["name"]]
                 elif b == "openai":

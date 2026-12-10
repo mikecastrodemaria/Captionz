@@ -64,7 +64,7 @@ def _openai_from_ui(s: Settings, oa_url, oa_key, oa_model="") -> None:
 
 
 def get_backend(s: Settings):
-    key = (f"{s.backend}|{s.ollama_url}|{s.hf_model}|{s.llamacpp_model}|{s.max_tokens}|{s.no_think}"
+    key = (f"{s.show_all_models}|{s.backend}|{s.ollama_url}|{s.hf_model}|{s.llamacpp_model}|{s.max_tokens}|{s.no_think}"
            f"|{s.openai_url}|{s.openai_key}")
     if key not in _backend_cache:
         _backend_cache.clear()
@@ -77,8 +77,9 @@ def lc_registry() -> ModelRegistry:
     return ModelRegistry(Path(s.llamacpp_dir) if s.llamacpp_dir else LC_DIR)
 
 
-def list_models(backend, url, hf_model, lc_model, oa_url="", oa_key=""):
+def list_models(backend, url, hf_model, lc_model, oa_url="", oa_key="", show_all=False):
     s = Settings.load()
+    s.show_all_models = bool(show_all)
     s.backend, s.ollama_url, s.hf_model, s.llamacpp_model = backend, url or DEFAULT_OLLAMA_URL, hf_model or "", lc_model or ""
     _openai_from_ui(s, oa_url, oa_key)
     try:
@@ -269,6 +270,8 @@ def build(default_backend: str = DEFAULT_BACKEND) -> gr.Blocks:
                         oa_model = gr.Dropdown([], value=None, label="Modèle (choisis un modèle vision)", scale=3,
                                                visible=default_backend == "openai", allow_custom_value=True)
                         refresh = gr.Button("↻", scale=0, min_width=48)
+                    show_all = gr.Checkbox(value=s0.show_all_models, visible=default_backend == "ollama",
+                                           label="Afficher tous les modèles Ollama (même sans vision déclarée)")
                     status = gr.Markdown("…")
                     with gr.Accordion("Modèles llama.cpp (sans Ollama)", open=False, visible=default_backend == "llamacpp") as lc_box:
                         with gr.Row():
@@ -343,7 +346,10 @@ def build(default_backend: str = DEFAULT_BACKEND) -> gr.Blocks:
             return (gr.update(visible=b == "ollama"), gr.update(visible=b == "ollama"), gr.update(visible=b == "hf"),
                     gr.update(visible=b == "llamacpp"), gr.update(visible=b == "llamacpp"),
                     gr.update(visible=b == "openai"), gr.update(visible=b == "openai"), gr.update(visible=b == "openai"))
-        lm_in, lm_out = [backend, url, hf_model, lc_model, oa_url, oa_key], [model, hf_model, lc_model, oa_model, status]
+        lm_in = [backend, url, hf_model, lc_model, oa_url, oa_key, show_all]
+        lm_out = [model, hf_model, lc_model, oa_model, status]
+        show_all.change(list_models, lm_in, lm_out)
+        backend.change(lambda b: gr.update(visible=b == "ollama"), backend, show_all)
         backend.change(on_backend, backend, [url, model, hf_model, lc_model, lc_box, oa_url, oa_key, oa_model]) \
                .then(list_models, lm_in, lm_out)
         refresh.click(list_models, lm_in, lm_out)

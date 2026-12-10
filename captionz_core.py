@@ -125,6 +125,16 @@ VISION_NAME_HINTS = ("llava", "-vl", "vl:", "moondream", "minicpm-v", "bakllava"
 _THINK_RE = re.compile(r"<(think|thought)>[\s\S]*?(?:</>|$)", re.IGNORECASE)
 
 
+def order_ollama_models(vision: list[str], others: list[str]) -> list[str]:
+    """Order of the model list when "show all models" is on.
+
+    `vision` = models Ollama declares vision-capable (already sorted, known
+    vision names first); `others` = every other chat model, unsorted.
+    The first item of the returned list becomes the default selection.
+    """
+    return vision + sorted(others, key=str.lower)
+
+
 # --------------------------------------------------------------------------- #
 # Ollama client (stdlib only)
 # --------------------------------------------------------------------------- #
@@ -198,6 +208,27 @@ class OllamaClient:
                 vision.append(name)
         vision.sort(key=lambda n: (0 if any(k in n.lower() for k in VISION_NAME_HINTS) else 1, n.lower()))
         return vision
+
+    def list_caption_models(self, blocklist: list[str] | None = None, show_all: bool = False) -> list[str]:
+        """Models offered in the UIs. By default only those Ollama declares as
+        vision-capable. With `show_all`, every installed model that can chat is
+        offered too (embedding-only models excluded): useful when a vision model
+        is mis-declared by Ollama. A text-only model will simply ignore the image
+        or answer with an error."""
+        vision = self.list_vision_models(blocklist)
+        if not show_all:
+            return vision
+        block = [b.lower() for b in (blocklist or []) if b]
+        others = []
+        for m in self.list_models():
+            name = m.get("name") or m.get("model")
+            if not name or name in vision or any(b in name.lower() for b in block):
+                continue
+            caps = [c.lower() for c in (m.get("capabilities") or [])]
+            if caps == ["embedding"]:
+                continue
+            others.append(name)
+        return order_ollama_models(vision, others)
 
     @staticmethod
     def encode_image(path: Path, max_side: int = 1024, quality: int = 85) -> str:
@@ -293,6 +324,7 @@ class Settings:
     temperature: float = 0.2
     max_tokens: int = 1024          # num_predict cap (0 = no cap)
     no_think: bool = True           # disable thinking on models that support it
+    show_all_models: bool = False   # Ollama: also list models without the declared vision capability
     single_line: bool = True
     keep_alive: str = "10m"
     max_side: int = 1024
@@ -388,7 +420,8 @@ class OllamaBackend(Backend):
 
     def __init__(self, url: str = DEFAULT_OLLAMA_URL, keep_alive: str | int = "10m",
                  cpu_only: bool = False, blocklist: list[str] | None = None, max_tokens: int = 1024,
-                 no_think: bool = True):
+                 no_think: bool = True, show_all: bool = False):
+        self.show_all = show_all
         self.client = OllamaClient(url)
         self.keep_alive = keep_alive
         self.cpu_only = cpu_only
@@ -397,7 +430,7 @@ class OllamaBackend(Backend):
         self.no_think = no_think
 
     def list_models(self) -> list[str]:
-        return OllamaClient(self.client.base_url, timeout=15).list_vision_models(self.blocklist)
+        return OllamaClient(self.client.base_url, timeout=15).list_caption_models(self.blocklist, self.show_all)
 
     def is_loaded(self, model: str) -> bool:
         return model in self.client.loaded_models()
@@ -485,7 +518,8 @@ def make_backend(s: "Settings") -> Backend:
                                no_think=s.no_think)
     if s.backend == "openai":
         return OpenAIBackend(s.openai_url, s.openai_key, s.max_tokens)
-    return OllamaBackend(s.ollama_url, s.keep_alive, s.cpu_only, s.vision_blocklist, s.max_tokens, s.no_think)
+    return OllamaBackend(s.ollama_url, s.keep_alive, s.cpu_only, s.vision_blocklist, s.max_tokens, s.no_think,
+                         show_all=s.show_all_models)
 
 
 def active_model(s: "Settings") -> str:
